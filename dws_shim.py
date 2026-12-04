@@ -15,6 +15,7 @@ import time
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from dws_client import (
     EVENT,
@@ -28,6 +29,7 @@ from dws_client import (
     stop_process,
     text_message,
 )
+from dws_contacts import ContactDirectory
 from dws_store import Ledger, private_file, wire
 
 log = logging.getLogger("ginno.dws_shim")
@@ -277,7 +279,10 @@ class Shim:
         receipt_lookup: bool,
     ):
         self.client = client
-        self.bindings = {b.binding_ref: b for b in bindings}
+        self.account = bindings[0]
+        self.directory = ContactDirectory(client, self.account)
+        self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
+        self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
         self.writer = writer
         self.receipt_lookup = receipt_lookup
@@ -318,9 +323,19 @@ class Shim:
         return self.validated[binding.binding_ref]
 
     async def list_bindings(self):
-        own = await self.client.self_open_id(next(iter(self.bindings.values())).self_user_id)
+        own = await self.client.self_open_id(self.account.self_user_id)
+        saved = {
+            (row.peer_open_id, row.conversation_id): row.public()
+            for row in self.saved.values()
+            if row.self_open_id == own
+        }
         results = await asyncio.gather(
-            *(validate_binding(self.client, b, own) for b in self.bindings.values()),
+            *(
+                validate_binding(self.client, b, own)
+                for b in self.bindings.values()
+                if b.binding_ref not in self.saved
+                and (b.peer_open_id, b.conversation_id) not in saved
+            ),
             return_exceptions=True,
         )
         bindings = []
@@ -332,7 +347,36 @@ class Shim:
             else:
                 self.validated[result.binding_ref] = result
                 bindings.append(result.public())
-        return {"bindings": bindings}
+        return {"bindings": [*bindings, *saved.values()]}
+
+    async def bind_contact(self, ref: str):
+        contact, cid, self_id = await self.directory.resolve(ref, list(self.bindings.values()))
+        known = next(
+            (
+                row
+                for row in self.bindings.values()
+                if row.peer_open_id == contact.peer_id or row.conversation_id == cid
+            ),
+            None,
+        )
+        if known:
+            if known.peer_open_id != contact.peer_id or known.conversation_id != cid:
+                raise DwsError("CONTACT_UNVERIFIED")
+            if known.self_open_id not in (None, self_id):
+                raise DwsError("CONTACT_UNVERIFIED")
+            return {"binding": known.public()}
+        binding = replace(
+            self.account,
+            binding_ref="dws:" + uuid4().hex,
+            peer_open_id=contact.peer_id,
+            peer_label=contact.name,
+            conversation_id=cid,
+            self_open_id=self_id,
+        )
+        self.store.save_contact(binding)
+        self.saved[binding.binding_ref] = self.bindings[binding.binding_ref] = binding
+        self.validated[binding.binding_ref] = binding
+        return {"binding": binding.public()}
 
     async def observe(self, binding: Binding):
         binding = await self.verified(binding)
@@ -579,12 +623,27 @@ class Shim:
                     "send_idempotency": False,
                     "self_events": False,
                     "requires_confirmation": True,
+                    "contact_discovery": True,
                 },
             }
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
+        if method == "contacts.list":
+            query = params.get("query", "")
+            if (
+                not isinstance(query, str)
+                or len(query) > 80
+                or (query and not query.isprintable())
+            ):
+                raise DwsError("INVALID_ARGUMENT")
+            return await self.directory.list(query.strip())
+        if method == "contacts.bind":
+            candidate = params.get("contact_ref")
+            if not stable_id(candidate):
+                raise DwsError("INVALID_ARGUMENT")
+            return await self.bind_contact(candidate)
         if method not in {"sync.head", "sync.open", "sync.ack", "send.submit", "send.lookup"}:
             raise DwsError("UNSUPPORTED")
         ref = params.get("binding_ref")

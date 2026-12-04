@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 
 from dws_client import Binding, DwsError, MAX_FRAME_BYTES
@@ -42,6 +43,9 @@ CREATE TABLE IF NOT EXISTS dws_bindings (
     ref TEXT PRIMARY KEY, identity TEXT NOT NULL, head INTEGER NOT NULL DEFAULT 0,
     floor INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0,
     observing INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS dws_contacts (
+    ref TEXT PRIMARY KEY REFERENCES dws_bindings(ref), profile TEXT NOT NULL, contact TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS dws_events (
     ref TEXT NOT NULL REFERENCES dws_bindings(ref), cursor INTEGER NOT NULL,
@@ -96,14 +100,35 @@ class Ledger:
                 db.close()
 
     def register(self, binding: Binding):
-        identity = json.dumps(binding.identity(), separators=(",", ":"))
         with self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO dws_bindings(ref,identity) VALUES (?,?)",
-                (binding.binding_ref, identity),
-            )
+            self._register(binding)
+
+    def _register(self, binding: Binding):
+        identity = json.dumps(binding.identity(), separators=(",", ":"))
+        self.db.execute(
+            "INSERT OR IGNORE INTO dws_bindings(ref,identity) VALUES (?,?)",
+            (binding.binding_ref, identity),
+        )
         if self.state(binding.binding_ref)["identity"] != identity:
             raise DwsError("UNKNOWN_BINDING")
+
+    def save_contact(self, binding: Binding):
+        with self.db:
+            self._register(binding)
+            self.db.execute(
+                "INSERT INTO dws_contacts VALUES (?,?,?)",
+                (
+                    binding.binding_ref,
+                    binding.profile,
+                    json.dumps(asdict(binding), ensure_ascii=False),
+                ),
+            )
+
+    def contacts(self, profile: str) -> list[Binding]:
+        rows = self.db.execute(
+            "SELECT contact FROM dws_contacts WHERE profile=? ORDER BY rowid", (profile,)
+        )
+        return [Binding(**json.loads(row["contact"])) for row in rows]
 
     def state(self, ref: str):
         return self.db.execute("SELECT * FROM dws_bindings WHERE ref=?", (ref,)).fetchone()
