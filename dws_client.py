@@ -346,11 +346,9 @@ class DwsClient:
             raise DwsError("UNKNOWN_BINDING")
         return model["openDingTalkId"]
 
-    async def conversation(self, binding: Binding):
+    async def conversation_id(self, peer_open_id: str, *, require_direct: bool = True) -> str:
         value = _payload(
-            await self.json(
-                "chat", "+conversation-info", "--open-dingtalk-id", binding.peer_open_id
-            ),
+            await self.json("chat", "+conversation-info", "--open-dingtalk-id", peer_open_id),
             "openConversationId",
             "conversationId",
             "conversationInfo",
@@ -362,10 +360,25 @@ class DwsClient:
                 break
         conversation = value.get("openConversationId", value.get("conversationId"))
         kind = value.get("conversationType", value.get("type"))
+        kind = kind.lower() if isinstance(kind, str) else None
+        direct = value.get("singleChat")
         if (
-            conversation != binding.conversation_id
-            or value.get("singleChat") is False
-            or (isinstance(kind, str) and kind.lower() in {"group", "groupchat"})
+            not stable_id(conversation)
+            or direct is False
+            or kind in {"group", "groupchat"}
+            or (
+                require_direct
+                and direct is not True
+                and kind not in {"direct", "p2p", "singlechat"}
+            )
+        ):
+            raise DwsError("UNKNOWN_BINDING")
+        return conversation
+
+    async def conversation(self, binding: Binding):
+        if (
+            await self.conversation_id(binding.peer_open_id, require_direct=False)
+            != binding.conversation_id
         ):
             raise DwsError("UNKNOWN_BINDING")
 

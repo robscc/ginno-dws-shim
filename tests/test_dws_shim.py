@@ -53,11 +53,19 @@ if method == ('auth', 'status'):
     assert '--readonly' in args
     out({'authenticated':load('auth.json', True),'corp_id':'org','user_id':'self-user'})
 elif method == ('contact', 'user'):
-    assert args[2] == 'get-self'
-    out({'success':True,'result':[{'orgEmployeeModel':{'userId':'self-user','corpId':'org','openDingTalkId':'open-self'}}]})
+    if args[2] == 'search':
+        query = next(value.removeprefix('--query=') for value in args if value.startswith('--query='))
+        out({'success':True,'result':load('directory.json', {}).get(query, [])})
+    else:
+        assert args[2] == 'get-self'
+        out({'success':True,'result':[{'orgEmployeeModel':{'userId':'self-user','corpId':'org','openDingTalkId':'open-self'}}]})
+elif method == ('chat', '+recent-conversations'):
+    assert '.' not in arg('--start') and '.' not in arg('--end') and arg('--start') < arg('--end')
+    out({'ok':True,'data':load('recent.json', {'complete':True,'conversations':[]})})
 elif method == ('chat', '+conversation-info'):
-    assert arg('--open-dingtalk-id') == 'open-peer'
-    out({'success':True,'result':[{'openConversationId':load('conversation.json','direct-chat'),'singleChat':True}]})
+    peer = arg('--open-dingtalk-id')
+    result = {'openConversationId':load('conversation.json','direct-chat'),'singleChat':True} if peer == 'open-peer' else load('direct-chats.json', {})[peer]
+    out({'success':True,'result':{'conversationInfo':result}})
 elif method == ('event', 'consume'):
     assert args[2] == 'user_im_message_receive_o2o' and arg('--open-dingtalk-id') == 'open-peer'
     assert '--flatten' in args and arg('--format') == 'ndjson'
@@ -345,6 +353,7 @@ async def test_live_identity_filters_distinct_messages_and_replay(fixture):
             send_idempotency=False,
             send_lookup=True,
             requires_confirmation=True,
+            contact_discovery=True,
         )
         assert await open_fresh(pool, frames) == 0
         text = "  两条同文消息\n保留空格  "
@@ -684,5 +693,118 @@ async def test_early_self_echo_uses_remote_message_id(fixture):
         assert reply["data"] == {"author": "peer", "text": "收到"}
         assert manual["data"] == {"author": "self_unknown", "text": text}
         assert sent(root) == [[key, text]]
+    finally:
+        await pool.close()
+
+
+async def test_selects_exact_recent_chat_and_reuses_manual_selection_after_restart(fixture):
+    root, database, config = fixture
+    names = [
+        dict(name="同名同事", userId="1001", openDingTalkId="open-a"),
+        dict(name="同名同事", userId="1002", openDingTalkId="open-b"),
+    ]
+    save(root, "directory.json", {"同名同事": names, "1002": names, "1003": names})
+    save(
+        root,
+        "direct-chats.json",
+        {
+            "open-a": {"openConversationId": "direct-a", "singleChat": True},
+            "open-b": {"openConversationId": "direct-b", "singleChat": True},
+        },
+    )
+    save(
+        root,
+        "recent.json",
+        {
+            "complete": True,
+            "conversations": [
+                {"type": "group", "conversationId": "a-group", "name": "群聊"},
+                {
+                    "type": "direct",
+                    "conversationId": "direct-b",
+                    "name": "同名同事",
+                    "latestMessageTime": "2026-12-04 12:00:00",
+                },
+            ],
+        },
+    )
+    pool = host(config, asyncio.Queue())
+    try:
+        [recent] = (await call(pool, "contacts.list"))["contacts"]
+        assert recent["peer_label"] == "同名同事" and recent["detail"] == "2026-12-04 12:00:00"
+        assert not set(recent) & {"userId", "openDingTalkId", "conversationId"}
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM dws_contacts").fetchone()[0] == 0
+        saved = (await call(pool, "contacts.bind", contact_ref=recent["contact_ref"]))[
+            "binding"
+        ]
+        assert (
+            saved["peer_label"] == "同名同事" and saved["binding_ref"] != BINDING["binding_ref"]
+        )
+        results = (await call(pool, "contacts.list", query="同名同事"))["contacts"]
+        assert [entry["detail"] for entry in results] == ["1001", "1002"]
+        exact = (await call(pool, "contacts.list", query="1002"))["contacts"]
+        assert [entry["detail"] for entry in exact] == ["1002"]
+        assert await call(pool, "contacts.bind", contact_ref=exact[0]["contact_ref"]) == {
+            "binding": saved
+        }
+        assert await call(pool, "contacts.list", query="1003") == {"contacts": []}
+        assert not sent(root)
+        with sqlite3.connect(database) as db:
+            ([identity],) = db.execute(
+                "SELECT identity FROM dws_bindings WHERE ref=?", (saved["binding_ref"],)
+            )
+            assert json.loads(identity)[2:] == ["open-b", "direct-b"]
+    finally:
+        await pool.close()
+
+    restarted = host(config, asyncio.Queue())
+    try:
+        assert {row["binding_ref"] for row in await restarted.list_bindings()} == {
+            BINDING["binding_ref"],
+            saved["binding_ref"],
+        }
+        with pytest.raises(ShimError, match="^CONTACT_EXPIRED$"):
+            await call(restarted, "contacts.bind", contact_ref=recent["contact_ref"])
+    finally:
+        await restarted.close()
+
+
+async def test_contact_discovery_ignores_partial_history_and_rejects_unverified_targets(
+    fixture,
+):
+    root, database, config = fixture
+    save(
+        root,
+        "directory.json",
+        {"1001": [dict(name="测试同事", userId="1001", openDingTalkId="open-a")]},
+    )
+    save(
+        root,
+        "recent.json",
+        {
+            "complete": False,
+            "conversations": [
+                {"type": "direct", "conversationId": "direct-a", "name": "测试同事"},
+            ],
+        },
+    )
+    save(
+        root,
+        "direct-chats.json",
+        {"open-a": {"openConversationId": "a-group", "singleChat": False}},
+    )
+    pool = host(config, asyncio.Queue())
+    try:
+        with pytest.raises(ShimError, match="^HISTORY_INCOMPLETE$"):
+            await call(pool, "contacts.list")
+        with pytest.raises(ShimError, match="^CONTACT_EXPIRED$"):
+            await call(pool, "contacts.bind", contact_ref="open-a")
+        [candidate] = (await call(pool, "contacts.list", query="1001"))["contacts"]
+        with pytest.raises(ShimError, match="^CONTACT_UNVERIFIED$"):
+            await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM dws_contacts").fetchone()[0] == 0
+        assert not sent(root)
     finally:
         await pool.close()

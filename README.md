@@ -2,7 +2,7 @@
 
 2026-12-04 · 对接 Ginno shim v1 · 支持钉钉 dws `v1.0.69`、`v1.0.71`
 
-首版支持**一个已登录的个人 OAuth 账号、配置中选定的单聊、纯文本消息**。shim 把每条钉钉来信原样送给 Ginno，并按 Ginno 提交的固定收件人与正文发送。目标、口吻、连续来信合并、草稿批准与接管均由 Ginno 处理。适配器入口见 [dws_shim.py](dws_shim.py)。通用帧定义见 [Ginno shim v1 手册](https://github.com/robscc/ginno/blob/main/docs/delegated-chat-shim.md)。
+支持**一个已登录的个人 OAuth 账号、用户选定的单聊和纯文本消息**。shim 把每条钉钉来信原样送给 Ginno，并按 Ginno 提交的固定收件人与正文发送。目标、口吻、连续来信合并、草稿批准与接管均由 Ginno 处理。适配器入口见 [dws_shim.py](dws_shim.py)。通用帧定义见 [Ginno shim v1 手册](https://github.com/robscc/ginno/blob/main/docs/delegated-chat-shim.md)。
 
 运行环境为 macOS 或 Linux、Python 3.11+ 和已登录的 `dws`。适配器使用 Python 标准库。Ginno 宿主需支持 `requires_confirmation` 和 `approved_cursor`。安装和账号绑定见第 2、5 节。
 
@@ -160,6 +160,10 @@ python3 dws_shim.py \
 ```
 
 将以下内容保存为 `$GINNO_HOME/delegated-chat-shims.json`，默认目录为 `~/.ginno/`。示例中的 Python 3.11 或更新版本、程序、二进制和绑定配置均替换成本机绝对路径。`--db` 指向由当前用户管理的目录。完成配置后重启 Ginno，从普通会话点「委托代聊」。
+
+支持联系人发现的 Ginno 可点「最近单聊」，也可输入姓名或工号搜索。同名候选显示工号。选中最近单聊时，shim 会用钉钉返回的单聊 ID 核对收件人。已选绑定存入 `--db` 指向的 SQLite，重启后仍可选用。已有手工绑定继续从 `bindings.json` 加载。
+
+最近单聊优先查过去两小时。没有单聊时查过去 24 小时。分页未完成时尝试最近 30 分钟，仍无法取得完整结果时可继续用通讯录搜索。
 
 ```json
 {
