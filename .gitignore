@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+bindings.json
+delegated-chat-shims.json
+*.sqlite3*
+*.db*
+*.log

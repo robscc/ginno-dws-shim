@@ -1,0 +1,688 @@
+"""Exercise the DWS adapter through its stdio protocol and optional Ginno host."""
+
+import asyncio
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+SHIM = Path(__file__).resolve().parents[1] / "dws_shim.py"
+EVENT = "user_im_message_receive_o2o"
+BINDING = {
+    "binding_ref": "dws:binding-01",
+    "profile": "org:self-user",
+    "self_user_id": "self-user",
+    "self_open_id": "open-self",
+    "peer_open_id": "open-peer",
+    "conversation_id": "direct-chat",
+    "account_label": "钉钉测试账号",
+    "peer_label": "测试联系人",
+}
+FAKE_DWS = r"""
+import json
+import os
+import select
+import sys
+import time
+from pathlib import Path
+
+root = Path(os.environ['GINNO_TEST_DWS_DIR'])
+args = sys.argv[1:]
+
+def out(data):
+    print(json.dumps(data, ensure_ascii=False), flush=True)
+
+def load(name, default):
+    path = root/name
+    return json.loads(path.read_text()) if path.exists() else default
+
+def arg(name):
+    return args[args.index(name)+1]
+
+if args == ['--version']:
+    print('dws version v1.0.69 (fixture)')
+    sys.exit(0)
+assert args[:2] == ['--profile', 'org:self-user'], args
+args = args[2:]
+method = tuple(args[:2])
+stream = root/'events.jsonl'
+if method == ('auth', 'status'):
+    assert '--readonly' in args
+    out({'authenticated':load('auth.json', True),'corp_id':'org','user_id':'self-user'})
+elif method == ('contact', 'user'):
+    assert args[2] == 'get-self'
+    out({'success':True,'result':[{'orgEmployeeModel':{'userId':'self-user','corpId':'org','openDingTalkId':'open-self'}}]})
+elif method == ('chat', '+conversation-info'):
+    assert arg('--open-dingtalk-id') == 'open-peer'
+    out({'success':True,'result':[{'openConversationId':load('conversation.json','direct-chat'),'singleChat':True}]})
+elif method == ('event', 'consume'):
+    assert args[2] == 'user_im_message_receive_o2o' and arg('--open-dingtalk-id') == 'open-peer'
+    assert '--flatten' in args and arg('--format') == 'ndjson'
+    print('[event] ready event_key=user_im_message_receive_o2o bus_pid=314 subscribe_id=sub-1',file=sys.stderr,flush=True)
+    print('[event] transport {"state":"idle","source":"inferred","observed":true,"reconnect_count":0}',file=sys.stderr,flush=True)
+    position = 0
+    while True:
+        if select.select([sys.stdin],[],[],0.025)[0] and not sys.stdin.buffer.read(1):
+            sys.exit(0)
+        if (root/'reconnect').is_file():
+            (root/'reconnect').unlink()
+            print('[event] transport {"state":"reconnecting","source":"inferred","observed":true,"reconnect_count":1}',file=sys.stderr,flush=True)
+        if stream.is_file():
+            lines = stream.read_text().splitlines()[position:]
+            for line in lines:
+                if line:
+                    out(json.loads(line))
+            position += len(lines)
+elif method == ('chat', '+messages-mget'):
+    wanted = arg('--msg-ids')
+    rows = load('details.json',{})
+    out({'contractVersion':'im.message-list.v1','messagesComplete':wanted in rows,
+         'messages':[rows[wanted]] if wanted in rows else [],'notFoundCount':0 if wanted in rows else 1})
+elif method == ('chat', '+chat-messages'):
+    assert arg('--open-dingtalk-id') == 'open-peer' and '--page-all' in args and arg('--order') == 'asc'
+    assert arg('--start') < arg('--end')
+    out({'contractVersion':'im.message-list.v1','complete':True,'paginationKnown':True,
+         'hasMore':False,'failures':[],'messages':load('history.json',[])})
+elif method == ('chat', '+messages-send'):
+    assert arg('--as') == 'user' and arg('--open-dingtalk-id') == 'open-peer'
+    assert arg('--msg-type') == 'text' and arg('--text') == '-' and '--body-stdin' in args
+    text = sys.stdin.buffer.read().decode()
+    key = arg('--idempotency-key')
+    if '--dry-run' in args:
+        assert '--yes' not in args
+        out({'executed':False,'actions':[{'tool':'send_personal_message','identity':'user','arguments':{'receiverOpenDingTalkId':'open-peer','uuid':key,
+             'msgType':'text','content':json.dumps({'content':text.strip()})}}]})
+    else:
+        assert '--yes' in args
+        with (root/'sent.jsonl').open('a') as file:
+            file.write(json.dumps([key,text])+'\n')
+        mode = load('send-mode.json','accepted')
+        if mode == 'lost':
+            sys.exit(2)
+        if mode == 'early_echo':
+            time.sleep(1)
+        ref = {'openMessageId':'message-'+key, 'openConversationId':'direct-chat'}
+        receipt = {'contractVersion':'im.message-send-receipt.v1','openTaskId':'task-'+key,
+                   'readyForMessageActions':mode == 'accepted'}
+        if mode == 'accepted':
+            receipt['messageRef'] = ref
+        out({'data':{'sendReceipt':receipt}})
+elif method == ('chat', '+messages-query-send-status'):
+    task = arg('--open-task-id')
+    ref = {'openMessageId':task.replace('task-','message-'),
+           'openConversationId':load('status-conversation.json','direct-chat')}
+    out({'contractVersion':'im.message-send-status.v1','openTaskId':task,
+         'success':True,'readyForMessageActions':True,'messageRef':ref,
+         'result':dict(ref, sendStatus=load('status.json','PROCESSING'),
+                       openConversationId=load('inner-status-conversation.json',ref['openConversationId']))})
+else:
+    raise AssertionError(args)
+"""
+
+
+@pytest.fixture
+def fixture(tmp_path, monkeypatch):
+    monkeypatch.setenv("GINNO_TEST_DWS_DIR", str(tmp_path))
+    fake = tmp_path / "dws"
+    fake.write_text(f"#!{sys.executable}\n{FAKE_DWS}", encoding="utf-8")
+    fake.chmod(0o700)
+    settings = tmp_path / "bindings.json"
+    settings.write_text(
+        json.dumps({"bindings": [BINDING], "receipt_lookup_verified": True}), encoding="utf-8"
+    )
+    settings.chmod(0o600)
+    database = tmp_path / "shim.sqlite3"
+    instances = tmp_path / "instances.json"
+    instances.write_text(
+        json.dumps(
+            {
+                "instances": [
+                    {
+                        "instance_id": "dws",
+                        "command": sys.executable,
+                        "args": [
+                            str(SHIM),
+                            "--dws",
+                            str(fake),
+                            "--config",
+                            str(settings),
+                            "--db",
+                            str(database),
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    return tmp_path, database, instances
+
+
+def save(root, filename, value):
+    temp = root / (filename + ".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    temp.replace(root / filename)
+
+
+def messages(root, rows, *, untyped=False, extra_detail=None):
+    detail = {}
+    frames = []
+    for identifier, text, overrides in rows:
+        value = dict(
+            type=EVENT,
+            subscribe_id="sub-1",
+            conversation_id="direct-chat",
+            sender_open_dingtalk_id="open-peer",
+            message_id=identifier,
+            event_id="event-" + identifier,
+            content=text,
+        )
+        value.update(overrides)
+        detail[identifier] = dict(
+            messageId=identifier,
+            conversationId=value["conversation_id"],
+            senderId=value["sender_open_dingtalk_id"],
+            text=text,
+        )
+        if not untyped:
+            detail[identifier]["messageType"] = "text"
+        detail[identifier].update((extra_detail or {}).get(identifier, {}))
+        frames.append(value)
+    save(root, "details.json", detail)
+    target = root / "events.tmp"
+    target.write_text(
+        "".join(json.dumps(frame, ensure_ascii=False) + "\n" for frame in frames),
+        encoding="utf-8",
+    )
+    target.replace(root / "events.jsonl")
+
+
+async def noop(*_):
+    pass
+
+
+class ShimError(Exception):
+    pass
+
+
+class ProtocolHost:
+    """Run the wire tests without importing the Ginno runtime."""
+
+    def __init__(self, config, events, offline):
+        [self.instance] = json.loads(config.read_text())["instances"]
+        self.events = events
+        self.offline = offline
+        self.process = None
+        self.reader = None
+        self.pending = {}
+        self.connect_lock = asyncio.Lock()
+        self.closing = False
+
+    async def start(self):
+        async with self.connect_lock:
+            if self.reader and not self.reader.done():
+                return
+            if self.process:
+                await asyncio.wait_for(self.process.wait(), 6)
+            self.process = await asyncio.create_subprocess_exec(
+                self.instance["command"],
+                *self.instance["args"],
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                limit=256 * 1024,
+            )
+            self.reader = asyncio.create_task(self.read())
+            hello = await self.exchange("hello", {"versions": [1]})
+            assert hello["version"] == 1
+            self.capabilities = hello["capabilities"]
+
+    async def read(self):
+        try:
+            while line := await self.process.stdout.readline():
+                frame = json.loads(line)
+                if frame["type"] == "response":
+                    if pending := self.pending.get(frame["id"]):
+                        pending.set_result(frame)
+                else:
+                    assert frame["type"] == "event"
+                    self.events.put_nowait(frame)
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(ShimError("DISCONNECTED"))
+            if not self.closing:
+                await self.offline(self.instance["instance_id"])
+
+    async def exchange(self, method, params):
+        identifier = uuid4().hex
+        frame = {"type": "request", "id": identifier, "method": method, "params": params}
+        future = self.pending[identifier] = asyncio.get_running_loop().create_future()
+        try:
+            self.process.stdin.write((json.dumps(frame, ensure_ascii=False) + "\n").encode())
+            await self.process.stdin.drain()
+            response = await asyncio.wait_for(future, 10)
+        finally:
+            self.pending.pop(identifier, None)
+        if not response["ok"]:
+            raise ShimError(response["error"]["code"])
+        return response["result"]
+
+    async def request(self, instance, method, params):
+        assert instance == self.instance["instance_id"]
+        await self.start()
+        return await self.exchange(method, params)
+
+    async def list_bindings(self):
+        instance = self.instance["instance_id"]
+        result = await self.request(instance, "bindings.list", {})
+        return [
+            dict(binding, instance_id=instance, capabilities=self.capabilities)
+            for binding in result["bindings"]
+        ]
+
+    async def close(self):
+        self.closing = True
+        if not self.process:
+            return
+        self.process.stdin.close()
+        try:
+            await asyncio.wait_for(self.process.wait(), 5)
+        except TimeoutError:
+            self.process.kill()
+            await self.process.wait()
+        await self.reader
+
+
+def host(instances, events, offline=None):
+    return ProtocolHost(instances, events, noop if offline is None else offline)
+
+
+async def call(pool, method, **params):
+    return await pool.request("dws", method, {"binding_ref": BINDING["binding_ref"], **params})
+
+
+async def next_event(events, name=None):
+    frame = await asyncio.wait_for(events.get(), 6)
+    if name:
+        assert frame["name"] == name
+    return frame
+
+
+def sent(root):
+    path = root / "sent.jsonl"
+    return (
+        [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+    )
+
+
+async def open_fresh(pool, events):
+    cursor = (await call(pool, "sync.head"))["cursor"]
+    assert await call(pool, "sync.open", after=cursor) == {"head": cursor}
+    assert (await next_event(events, "sync.ready"))["data"] == {"through": cursor}
+    return cursor
+
+
+async def test_live_identity_filters_distinct_messages_and_replay(fixture):
+    root, database, instances = fixture
+    frames = asyncio.Queue()
+    pool = host(instances, frames)
+    try:
+        await pool.start()
+        [binding] = await pool.list_bindings()
+        assert set(binding) == {
+            "instance_id",
+            "binding_ref",
+            "account_label",
+            "peer_label",
+            "capabilities",
+        }
+        assert binding["capabilities"] == dict(
+            typing=False,
+            replay=False,
+            self_events=False,
+            send_idempotency=False,
+            send_lookup=True,
+            requires_confirmation=True,
+        )
+        assert await open_fresh(pool, frames) == 0
+        text = "  两条同文消息\n保留空格  "
+        messages(
+            root,
+            [
+                ("noise-sub", "ignore", {"subscribe_id": "other"}),
+                ("noise-conv", "ignore", {"conversation_id": "another-chat"}),
+                ("noise-sender", "ignore", {"sender_open_dingtalk_id": "open-other"}),
+                ("first", text, {}),
+                ("first", text, {"event_id": "duplicate-delivery"}),
+                ("second", text, {}),
+                ("third", "更正", {}),
+            ],
+        )
+        events = [await next_event(frames, "message") for _ in range(3)]
+        assert [f["cursor"] for f in events] == [1, 2, 3]
+        assert [f["event_id"] for f in events] == [
+            "dws:msg:first",
+            "dws:msg:second",
+            "dws:msg:third",
+        ]
+        assert [f["data"]["text"] for f in events] == [text, text, "更正"]
+        assert await call(pool, "sync.ack", cursor=3) == {"acked": 3}
+        assert await call(pool, "sync.open", after=1) == {"head": 3}
+        assert [await next_event(frames), await next_event(frames)] == events[1:]
+        assert (await next_event(frames, "sync.ready"))["data"] == {"through": 3}
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT acked FROM dws_bindings").fetchone() == (3,)
+            assert db.execute(
+                "SELECT source_event FROM dws_events WHERE cursor=1"
+            ).fetchone() == ("event-first",)
+        assert not sent(root)
+    finally:
+        await pool.close()
+
+
+async def test_confirmed_exact_text_once_and_read_only_late_receipt(fixture):
+    root, _, instances = fixture
+    frames = asyncio.Queue()
+    pool = host(instances, frames)
+    try:
+        await pool.start()
+        await open_fresh(pool, frames)
+        text = "@proof.txt\n下一行"
+        assert (await call(pool, "send.submit", send_key="unconfirmed", text=text))[
+            "reason_code"
+        ] == "CONFIRMATION_REQUIRED"
+        assert not sent(root)
+        # Incompatible CLI normalization must fail before the write subprocess starts.
+        result = await call(
+            pool,
+            "send.submit",
+            send_key="whitespace",
+            text="  " + text + "\n",
+            approved_cursor=0,
+        )
+        assert result == {"state": "failed_before_accept", "reason_code": "TEXT_CHANGED"}
+        error_receipt = await next_event(frames, "send.receipt")
+        cursor = error_receipt["cursor"]
+        await call(pool, "sync.ack", cursor=cursor)
+        save(root, "send-mode.json", "task")
+        params = dict(send_key="approved", text=text, approved_cursor=cursor)
+        one, two = await asyncio.gather(
+            *(call(pool, "send.submit", **params) for _ in range(2))
+        )
+        assert one == two == {"state": "unknown"}
+        assert sent(root) == [["approved", text]]
+        assert await call(pool, "send.lookup", send_key="approved") == {"state": "unknown"}
+        save(root, "status.json", "success")
+        save(root, "status-conversation.json", "other-direct-chat")
+        assert await call(pool, "send.lookup", send_key="approved") == {"state": "unknown"}
+        save(root, "status-conversation.json", "direct-chat")
+        save(root, "inner-status-conversation.json", "other-direct-chat")
+        assert await call(pool, "send.lookup", send_key="approved") == {"state": "unknown"}
+        save(root, "inner-status-conversation.json", "direct-chat")
+        accepted = {"state": "accepted", "remote_id": "message-approved"}
+        assert await call(pool, "send.lookup", send_key="approved") == accepted
+        assert (await next_event(frames, "send.receipt"))["data"] == {
+            "send_key": "approved",
+            **accepted,
+        }
+        assert await call(pool, "send.submit", **params) == accepted
+        assert await call(pool, "send.submit", send_key="approved", text=text) == accepted
+        with pytest.raises(ShimError, match="KEY_CONFLICT"):
+            await call(pool, "send.submit", send_key="approved", text="changed")
+        assert sent(root) == [["approved", text]]
+    finally:
+        await pool.close()
+
+
+@pytest.mark.parametrize(
+    "sender,author", [("open-peer", "peer"), ("open-self", "self_unknown")]
+)
+async def test_preflight_detects_new_peer_or_self_message_before_any_write(
+    fixture, sender, author
+):
+    root, _, instances = fixture
+    frames = asyncio.Queue()
+    pool = host(instances, frames)
+    try:
+        await pool.start()
+        await open_fresh(pool, frames)
+        save(
+            root,
+            "history.json",
+            [
+                dict(
+                    messageId="history-1",
+                    conversationId="direct-chat",
+                    senderId=sender,
+                    messageType="text",
+                    text="新内容",
+                )
+            ],
+        )
+        result = await call(
+            pool, "send.submit", send_key="stale", text="旧稿", approved_cursor=0
+        )
+        assert result == {"state": "failed_before_accept", "reason_code": "STALE_DRAFT"}
+        assert (await next_event(frames, "message"))["data"] == {
+            "author": author,
+            "text": "新内容",
+        }
+        assert (await next_event(frames, "send.receipt"))["cursor"] == 2
+        assert not sent(root)
+    finally:
+        await pool.close()
+
+
+async def test_reconnect_marks_gap_and_lost_send_key_is_never_resent(fixture):
+    root, _, instances = fixture
+    frames, off = asyncio.Queue(), asyncio.Queue()
+
+    async def offline(_):
+        off.put_nowait(True)
+
+    pool = host(instances, frames, offline)
+    try:
+        await pool.start()
+        await open_fresh(pool, frames)
+        save(root, "send-mode.json", "lost")
+        params = {"send_key": "lost", "text": "正文", "approved_cursor": 0}
+        assert await call(pool, "send.submit", **params) == {"state": "unknown"}
+        (root / "reconnect").touch()
+        await asyncio.wait_for(off.get(), 6)
+        async with asyncio.timeout(6):
+            while not await pool.list_bindings():
+                await asyncio.sleep(0.04)
+        with pytest.raises(ShimError, match="^GAP$"):
+            await call(pool, "sync.open", after=0)
+        assert await open_fresh(pool, frames) == 1
+        assert await call(pool, "send.lookup", send_key="lost") == {"state": "unknown"}
+        assert await call(pool, "send.submit", **{**params, "approved_cursor": 1}) == {
+            "state": "unknown"
+        }
+        assert sent(root) == [["lost", "正文"]]
+    finally:
+        await pool.close()
+
+
+async def test_profile_or_conversation_mismatch_is_not_a_binding(fixture):
+    root, _, instances = fixture
+    pool = host(instances, asyncio.Queue())
+    try:
+        await pool.start()
+        save(root, "conversation.json", "wrong-chat")
+        assert await pool.list_bindings() == []
+        with pytest.raises(ShimError, match="UNKNOWN_BINDING"):
+            await call(pool, "sync.head")
+        save(root, "auth.json", False)
+        with pytest.raises(ShimError, match="AUTH_REQUIRED"):
+            await call(pool, "sync.head")
+        assert not sent(root)
+    finally:
+        await pool.close()
+
+
+async def test_early_untyped_self_echo_and_peer_reply_keep_mandate_running(fixture):
+    service_type = pytest.importorskip("ginno_runtime.delegated_chat").DelegatedChatService
+    pool_type = pytest.importorskip("ginno_runtime.delegated_chat.shim").ShimPool
+    root, _, config = fixture
+    owner = {"project_slug": "default", "session_id": "local-chat"}
+
+    class Driver:
+        async def run(self, context, refresh, emit):
+            current = await refresh()
+            evidence = [item["event_id"] for item in current["records"]]
+            return {
+                "action": "reply",
+                "text": "测试首句" if current["opening"] else "谢谢，验证通过。",
+                "evidence": evidence,
+                "covered_ids": evidence,
+                "covered_revision": current["revision"],
+            }
+
+    pool = pool_type(
+        config,
+        lambda *args: service.on_shim_event(*args),
+        lambda *args: service.on_shim_disconnect(*args),
+        retry_delay=0.03,
+    )
+    service = service_type(root / "host.sqlite3", pool, Driver(), quiet_seconds=0)
+    async with service.lifespan():
+        created = await service.create(
+            **owner,
+            request_id="create",
+            instance_id="dws",
+            binding_ref=BINDING["binding_ref"],
+            goal="联调",
+            scope="仅测试",
+        )
+
+        async def snapshot(when):
+            async with asyncio.timeout(10):
+                while True:
+                    state = await service.get(created["id"], **owner)
+                    if when(state):
+                        return state
+                    await asyncio.sleep(0.02)
+
+        opening = await snapshot(lambda s: s["phase"] == "ready")
+        save(root, "send-mode.json", "early_echo")
+        save(root, "status.json", "SUCCESS")
+        await service.action(
+            created["id"],
+            **owner,
+            request_id="start",
+            action="start",
+            expected_revision=opening["revision"],
+            draft_id=opening["draft"]["id"],
+            text=opening["draft"]["text"],
+        )
+        async with asyncio.timeout(8):
+            while not sent(root):
+                await asyncio.sleep(0.01)
+        ([key, text],) = sent(root)
+        messages(
+            root,
+            [
+                (f"message-{key}", text, {"sender_open_dingtalk_id": "open-self"}),
+                ("real-reply", "收到", {}),
+            ],
+            untyped=True,
+        )
+        review = await snapshot(lambda s: s["phase"] == "review")
+        assert (
+            review["draft"]["text"] == "谢谢，验证通过。"
+            and review["draft"]["approved"] is False
+        )
+        assert [event["text"] for event in review["events"] if event["kind"] == "incoming"] == [
+            "收到"
+        ]
+        assert [
+            event["status"] for event in review["events"] if event["kind"] == "outgoing"
+        ] == ["accepted"]
+        assert not any(event["kind"] == "self" for event in review["events"])
+        assert len(sent(root)) == 1
+        # Repeating the same text manually does not reuse the accepted message ID.
+        messages(
+            root,
+            [
+                (f"message-{key}", text, {"sender_open_dingtalk_id": "open-self"}),
+                ("real-reply", "收到", {}),
+                ("manual", text, {"sender_open_dingtalk_id": "open-self"}),
+            ],
+            untyped=True,
+        )
+        taken = await snapshot(lambda s: s["phase"] == "taken")
+        assert taken["pause_reason"] == "检测到来源未确认的本人发言"
+        assert len(sent(root)) == 1
+
+
+async def test_untyped_message_with_media_metadata_still_stops_the_stream(fixture):
+    root, database, config = fixture
+    frames, offline = asyncio.Queue(), asyncio.Event()
+
+    async def disconnected(_):
+        offline.set()
+
+    pool = host(config, frames, disconnected)
+    try:
+        await pool.start()
+        await open_fresh(pool, frames)
+        messages(
+            root,
+            [("photo", "照片说明", {})],
+            untyped=True,
+            extra_detail={"photo": {"resourceRefs": [{"resourceType": "image"}]}},
+        )
+        await asyncio.wait_for(offline.wait(), 7)
+        assert frames.empty() and not sent(root)
+        with sqlite3.connect(database) as db:
+            assert db.execute(
+                "SELECT reason FROM dws_gaps WHERE source='photo'"
+            ).fetchone() == ("UNSUPPORTED_MESSAGE",)
+    finally:
+        await pool.close()
+
+
+async def test_early_self_echo_uses_remote_message_id(fixture):
+    root, _, config = fixture
+    events = asyncio.Queue()
+    pool = host(config, events)
+    try:
+        await pool.start()
+        cursor = await open_fresh(pool, events)
+        save(root, "send-mode.json", "early_echo")
+        save(root, "status.json", "SUCCESS")
+        key, text = "send-key", "测试首句"
+        submission = asyncio.create_task(
+            call(pool, "send.submit", send_key=key, text=text, approved_cursor=cursor)
+        )
+        async with asyncio.timeout(8):
+            while not sent(root):
+                await asyncio.sleep(0.01)
+        remote = "message-" + key
+        messages(
+            root,
+            [
+                (remote, text, {"sender_open_dingtalk_id": "open-self"}),
+                ("reply", "收到", {}),
+                ("manual", text, {"sender_open_dingtalk_id": "open-self"}),
+            ],
+            untyped=True,
+        )
+        assert (await submission)["state"] == "unknown"
+        accepted = await next_event(events, "send.receipt")
+        assert accepted["data"] == {"state": "accepted", "send_key": key, "remote_id": remote}
+        echo, reply, manual = [await next_event(events, "message") for _ in range(3)]
+        assert echo["data"] == {
+            "author": "self_echo",
+            "text": text,
+            "send_key": key,
+            "remote_id": remote,
+        }
+        assert reply["data"] == {"author": "peer", "text": "收到"}
+        assert manual["data"] == {"author": "self_unknown", "text": text}
+        assert sent(root) == [[key, text]]
+    finally:
+        await pool.close()
