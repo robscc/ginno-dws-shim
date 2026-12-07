@@ -52,18 +52,36 @@ stream = root/'events.jsonl'
 if method == ('auth', 'status'):
     assert '--readonly' in args
     out({'authenticated':load('auth.json', True),'corp_id':'org','user_id':'self-user'})
+elif method == ('auth', 'login'):
+    assert '--yes' not in args and '--recommend' not in args and '--no-browser' not in args
+    (root/'reauthorized').touch()
+    (root/'recent-error.json').unlink(missing_ok=True)
+    out({'success':True})
 elif method == ('contact', 'user'):
     if args[2] == 'search':
         query = next(value.removeprefix('--query=') for value in args if value.startswith('--query='))
         out({'success':True,'result':load('directory.json', {}).get(query, [])})
     else:
         assert args[2] == 'get-self'
+        with (root/'identity-checks').open('a') as log:
+            log.write('get-self\n')
+        if error := load('identity-error.json', None):
+            out({'error':error})
+            sys.exit(1)
         out({'success':True,'result':[{'orgEmployeeModel':{'userId':'self-user','corpId':'org','openDingTalkId':'open-self'}}]})
 elif method == ('chat', '+recent-conversations'):
     assert '.' not in arg('--start') and '.' not in arg('--end') and arg('--start') < arg('--end')
+    if error := load('recent-error.json', None):
+        with (root/'recent-attempts').open('a') as log:
+            log.write('recent\n')
+        out({'ok':False,'outcome':'failed','error':error})
+        sys.exit(5)
     out({'ok':True,'data':load('recent.json', {'complete':True,'conversations':[]})})
 elif method == ('chat', '+conversation-info'):
     peer = arg('--open-dingtalk-id')
+    if error := load('conversation-errors.json', {}).get(peer):
+        out({'error':error})
+        sys.exit(1)
     result = {'openConversationId':load('conversation.json','direct-chat'),'singleChat':True} if peer == 'open-peer' else load('direct-chats.json', {})[peer]
     out({'success':True,'result':{'conversationInfo':result}})
 elif method == ('event', 'consume'):
@@ -332,6 +350,42 @@ async def open_fresh(pool, events):
     return cursor
 
 
+async def test_two_runtime_homes_use_independent_default_ledgers(fixture, monkeypatch):
+    root, explicit_database, instances = fixture
+    config = json.loads(instances.read_text())
+    args = config["instances"][0]["args"]
+    assert args[-2:] == ["--db", str(explicit_database)]
+    del args[-2:]
+    instances.write_text(json.dumps(config), encoding="utf-8")
+    first_home = root / "desktop"
+    second_home = root / "preflight"
+    first = host(instances, asyncio.Queue())
+    second = host(instances, asyncio.Queue())
+    try:
+        monkeypatch.setenv("GINNO_HOME", str(first_home))
+        await first.start()
+        monkeypatch.setenv("GINNO_HOME", str(second_home))
+        await second.start()
+        [first_binding] = await first.list_bindings()
+        [second_binding] = await second.list_bindings()
+        assert first_binding == second_binding
+        [first_db] = first_home.glob("delegated-shims/*/dws-shim.sqlite3")
+        [second_db] = second_home.glob("delegated-shims/*/dws-shim.sqlite3")
+        assert first_db.relative_to(first_home) == second_db.relative_to(second_home)
+        assert not explicit_database.exists()
+    finally:
+        await second.close()
+        await first.close()
+    monkeypatch.setenv("GINNO_HOME", str(first_home))
+    restarted = host(instances, asyncio.Queue())
+    try:
+        await restarted.start()
+        assert list(first_home.glob("delegated-shims/*/dws-shim.sqlite3")) == [first_db]
+        assert not sent(root)
+    finally:
+        await restarted.close()
+
+
 async def test_live_identity_filters_distinct_messages_and_replay(fixture):
     root, database, instances = fixture
     frames = asyncio.Queue()
@@ -354,6 +408,7 @@ async def test_live_identity_filters_distinct_messages_and_replay(fixture):
             send_lookup=True,
             requires_confirmation=True,
             contact_discovery=True,
+            contact_authorization=True,
         )
         assert await open_fresh(pool, frames) == 0
         text = "  两条同文消息\n保留空格  "
@@ -768,6 +823,73 @@ async def test_selects_exact_recent_chat_and_reuses_manual_selection_after_resta
             await call(restarted, "contacts.bind", contact_ref=recent["contact_ref"])
     finally:
         await restarted.close()
+
+
+async def test_recent_selection_reuses_verified_self_but_requires_live_chat_identity(fixture):
+    root, database, instances = fixture
+    save(root, "directory.json", {"新同事": [dict(name="新同事", userId="1001", openDingTalkId="open-recipient")]})
+    save(root, "recent.json", {"complete": True, "conversations": [
+        {"type": "direct", "conversationId": "direct-recipient", "name": "新同事"},
+    ]})
+    save(root, "direct-chats.json", {"open-recipient": {"openConversationId": "direct-recipient", "singleChat": True}})
+    timeout_error = {"category": "api", "message": "dial tcp: i/o timeout", "retryable": False}
+    pool = host(instances, asyncio.Queue())
+    try:
+        assert len(await pool.list_bindings()) == 1
+        recent_error = {"reason": "dns_resolution_failed", "retryable": False}
+        save(root, "recent-error.json", recent_error)
+        with pytest.raises(ShimError, match="^DWS_NETWORK_UNAVAILABLE$"):
+            await call(pool, "contacts.list")
+        (root / "recent-error.json").unlink()
+        [fresh] = (await call(pool, "contacts.list"))["contacts"]
+        assert "cached" not in fresh
+        save(root, "recent-error.json", recent_error)
+        [candidate] = (await call(pool, "contacts.list"))["contacts"]
+        assert candidate["cached"] is True and candidate["peer_label"] == fresh["peer_label"]
+        assert (root / "recent-attempts").read_text().splitlines() == ["recent", "recent"]
+        save(root, "identity-error.json", timeout_error)
+        save(root, "conversation-errors.json", {"open-recipient": timeout_error})
+        with pytest.raises(ShimError, match="^DWS_TIMEOUT$"):
+            await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM dws_contacts").fetchone()[0] == 0
+
+        # The same opaque candidate remains usable after the gateway recovers.
+        (root / "conversation-errors.json").unlink()
+        selected = await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        assert selected["binding"]["peer_label"] == "新同事"
+        assert (root / "identity-checks").read_text().splitlines() == ["get-self"]
+        save(root, "auth.json", False)
+        with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
+            await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
+            await call(pool, "contacts.list")
+        save(root, "auth.json", True)
+        with pytest.raises(ShimError, match="^DWS_NETWORK_UNAVAILABLE$"):
+            await call(pool, "contacts.list")
+        assert not sent(root)
+    finally:
+        await pool.close()
+
+
+async def test_recent_requires_reauthorization_when_dws_reports_invalid_auth_code(fixture):
+    root, _, instances = fixture
+    save(root, "recent-error.json", {
+        "category": "internal", "code": 5,
+        "message": "resolve access token: invalidParameter.authCode.notFound",
+    })
+    pool = host(instances, asyncio.Queue())
+    try:
+        with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
+            await call(pool, "contacts.list")
+        assert (root / "recent-attempts").read_text().splitlines() == ["recent"]
+        assert not (root / "reauthorized").exists()
+        assert await pool.request("dws", "contacts.authorize", {}) == {"authorized": True}
+        assert (root / "reauthorized").exists()
+        assert await call(pool, "contacts.list") == {"contacts": []}
+        assert not sent(root)
+    finally:
+        await pool.close()
 
 
 async def test_contact_discovery_ignores_partial_history_and_rejects_unverified_targets(

@@ -159,9 +159,13 @@ python3 dws_shim.py \
   --dws "$DWS" --config "$BINDINGS" --check
 ```
 
-将以下内容保存为 `$GINNO_HOME/delegated-chat-shims.json`，默认目录为 `~/.ginno/`。示例中的 Python 3.11 或更新版本、程序、二进制和绑定配置均替换成本机绝对路径。`--db` 指向由当前用户管理的目录。完成配置后重启 Ginno，从普通会话点「委托代聊」。
+将以下内容保存为 `$GINNO_HOME/delegated-chat-shims.json`，默认目录为 `~/.ginno/`。示例中的 Python 3.11 或更新版本、程序、二进制和绑定配置均替换成本机绝对路径。完成配置后重启 Ginno，从普通会话点「委托代聊」。
 
-支持联系人发现的 Ginno 可点「最近单聊」，也可输入姓名或工号搜索。同名候选显示工号。选中最近单聊时，shim 会用钉钉返回的单聊 ID 核对收件人。已选绑定存入 `--db` 指向的 SQLite，重启后仍可选用。已有手工绑定继续从 `bindings.json` 加载。
+省略 `--db` 时，适配器将台账存入该 Runtime 的 `$GINNO_HOME/delegated-shims/`，按 `--config` 的绝对路径定位。同一后端重启、热切换和回滚会继续使用原台账。已经使用 `--db` 的部署应保留原路径，以便继续核对已有投递。并行部署各用自己的 `GINNO_HOME` 与端口，显式配置 `--db` 时也应指定各自的文件。真实单聊由一个活动委托管理，并行测试使用独立测试绑定。
+
+支持联系人发现的 Ginno 可点「最近单聊」，也可输入姓名或工号搜索。同名候选显示工号。选中最近单聊时，shim 会用钉钉返回的单聊 ID 核对收件人。已选绑定存入本实例的 SQLite，重启后仍可选用。已有手工绑定继续从 `bindings.json` 加载。授权失效时，支持重新授权的 Ginno 会显示「在浏览器重新授权」。点击后，DWS 用同一个 profile 打开官方页面，完成授权后 Ginno 会自动重试查询。
+
+点选最近单聊时，适配器会用通讯录核对收件人，再比对钉钉返回的单聊 ID。短时间内可复用已核实的本账号身份，每次仍核对登录状态和收件人的单聊。渠道调用超时后，候选在有效期内可再次选择。遇到网关断连或超时时，最近单聊最多保留五分钟内最后一次完整查询的结果，并标记为缓存。
 
 最近单聊优先查过去两小时。没有单聊时查过去 24 小时。分页未完成时尝试最近 30 分钟，仍无法取得完整结果时可继续用通讯录搜索。
 
@@ -174,8 +178,7 @@ python3 dws_shim.py \
       "args": [
         "/absolute/path/to/dws_shim.py",
         "--dws", "/absolute/path/to/dws",
-        "--config", "/absolute/path/to/bindings.json",
-        "--db", "/absolute/path/to/dws-shim.sqlite3"
+        "--config", "/absolute/path/to/bindings.json"
       ]
     }
   ]

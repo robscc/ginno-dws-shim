@@ -126,14 +126,22 @@ def _error(raw: dict) -> DwsError:
     if not isinstance(error, dict):
         return DwsError("DWS_FAILED")
     before_accept = error.get("origin") == "client" and error.get("execution_started") is False
-    if error.get("category") in {"auth", "authentication", "permission"} or error.get("reason") in {
-        "auth_required",
-        "not_authenticated",
-        "token_expired",
-        "unauthorized",
-        "login_required",
-    }:
+    reason = error.get("reason")
+    message = error.get("message")
+    message = message.casefold() if isinstance(message, str) else ""
+    if (
+        error.get("category") in {"auth", "authentication", "permission"}
+        or reason in {"auth_required", "not_authenticated", "token_expired", "unauthorized", "login_required", "auth_refresh_failed"}
+        # DWS 1.0.69 may wrap a failed credential refresh as an internal error.
+        or "invalidparameter.authcode.notfound" in message
+    ):
         return DwsError("AUTH_REQUIRED", before_accept=before_accept)
+    if reason == "io_timeout" or "i/o timeout" in message:
+        return DwsError("DWS_TIMEOUT", before_accept=before_accept)
+    if reason in ("dns_resolution_failed", "connection_reset") or any(
+        signal in message for signal in ("no such host", "connection reset by peer")
+    ):
+        return DwsError("DWS_NETWORK_UNAVAILABLE", before_accept=before_accept)
     return DwsError("DWS_FAILED", before_accept=before_accept)
 
 
@@ -321,6 +329,13 @@ class DwsClient:
         ):
             raise _error(payload)
         return payload
+
+    async def authorize(self, self_user_id: str) -> None:
+        # The CLI opens the official browser flow and owns its loopback callback.
+        code, _, _ = await self._run(self.argv("auth", "login", "--format", "json"), timeout=600)
+        if code:
+            raise DwsError("AUTHORIZATION_FAILED")
+        await self.auth(self_user_id)
 
     async def auth(self, self_user_id: str):
         value = _payload(await self.json("auth", "status", "--readonly"), "authenticated")

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import asyncio
 import json
 import logging
@@ -281,6 +282,7 @@ class Shim:
         self.client = client
         self.account = bindings[0]
         self.directory = ContactDirectory(client, self.account)
+        self.authorization = asyncio.Lock()
         self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
         self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
@@ -323,7 +325,7 @@ class Shim:
         return self.validated[binding.binding_ref]
 
     async def list_bindings(self):
-        own = await self.client.self_open_id(self.account.self_user_id)
+        own = await self.directory.self_open_id()
         saved = {
             (row.peer_open_id, row.conversation_id): row.public()
             for row in self.saved.values()
@@ -624,12 +626,22 @@ class Shim:
                     "self_events": False,
                     "requires_confirmation": True,
                     "contact_discovery": True,
+                    "contact_authorization": True,
                 },
             }
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
+        if method == "contacts.authorize":
+            if params:
+                raise DwsError("INVALID_ARGUMENT")
+            if self.authorization.locked():
+                raise DwsError("AUTHORIZATION_IN_PROGRESS")
+            async with self.authorization:
+                await self.client.authorize(self.account.self_user_id)
+                await self.directory.invalidate_account_cache()
+            return {"authorized": True}
         if method == "contacts.list":
             query = params.get("query", "")
             if (
@@ -678,6 +690,8 @@ class Shim:
                 return  # sync.open writes the response before replay.
             frame = dict(type="response", id=request_id, ok=True, result=result)
         except DwsError as error:
+            if method in ("bindings.list", "contacts.list", "contacts.bind", "contacts.authorize"):
+                log.info("DWS %s failed (%s)", method, error.code)
             frame = dict(
                 type="response",
                 id=request_id,
@@ -745,27 +759,36 @@ async def run(args, bindings, lookup, store):
         output_transport.close()
 
 
+def default_database(config: Path) -> Path:
+    home = Path(os.environ.get("GINNO_HOME") or Path.home() / ".ginno").expanduser().resolve()
+    binding_config = hashlib.sha256(os.fsencode(config.resolve())).hexdigest()
+    return home / "delegated-shims" / binding_config / "dws-shim.sqlite3"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dws", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--db", type=Path)
+    parser.add_argument("--db", type=Path, help="Ledger path. Defaults to a per-config path under GINNO_HOME.")
     parser.add_argument(
         "--check",
         action="store_true",
         help="Verify version, account and conversations without a listener or send.",
     )
     args = parser.parse_args()
-    if not args.dws.is_absolute() or (not args.check and args.db is None):
-        parser.error("--dws requires an absolute path, and --db is required for the shim")
+    if not args.dws.is_absolute():
+        parser.error("--dws requires an absolute path")
     os.umask(0o077)
     try:
         bindings, lookup = load_config(args.config)
         if args.check:
             asyncio.run(run(args, bindings, lookup, None))
         else:
+            database = args.db if args.db is not None else default_database(args.config)
+            if args.db is None:
+                database.parent.mkdir(parents=True, exist_ok=True)
             with private_file(
-                args.db.with_name(args.db.name + ".log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                database.with_name(database.name + ".log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT
             ) as fd:
                 with os.fdopen(os.dup(fd), "a", encoding="utf-8") as log_file:
                     logging.basicConfig(
@@ -774,7 +797,7 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s",
                     )
                     try:
-                        with Ledger.open(args.db) as store:
+                        with Ledger.open(database) as store:
                             asyncio.run(run(args, bindings, lookup, store))
                     except _STOP_ERRORS as error:
                         log.error("DWS shim stopped (%s)", error_code(error))
