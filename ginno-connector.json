@@ -5,12 +5,10 @@
   "name": "钉钉 DWS",
   "entry": "connector/entry.py",
   "auto_reply": false,
+  "contact_discovery": true,
   "fields": [
-    {"id": "profile", "label": "已登录的 DWS 账号（corpId:userId）"},
-    {"id": "peer_open_id", "label": "收件人的 openDingTalkId"},
-    {"id": "conversation_id", "label": "单聊的 openConversationId"},
+    {"id": "profile", "label": "DWS 账号（corpId:userId）", "required": false, "auto_fill": true},
     {"id": "account_label", "label": "账号显示名", "required": false},
-    {"id": "peer_label", "label": "联系人显示名", "required": false},
     {"id": "dws_path", "label": "DWS 可执行文件绝对路径", "required": false},
     {"id": "dws_config_dir", "label": "DWS 配置目录绝对路径", "required": false}
   ]

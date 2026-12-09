@@ -42,13 +42,22 @@ def managed(tmp_path):
     }
     config.update(dws_path=str(fake), dws_config_dir=str(config_dir))
 
-    def start(mode, directory, **overrides):
+    def start(mode, directory, *, seeded=False, **overrides):
         data = tmp_path / directory / "data"
         data.mkdir(parents=True, exist_ok=True)
         args = ["-I", "-S", "-B", str(entry), f"--ginno-{mode}"]
         if mode != "probe":
             settings, secrets = data.parent / "config.json", data.parent / "secrets.json"
-            settings.write_text(json.dumps({"mode": "review", "values": config | overrides}))
+            values = (
+                config
+                if seeded
+                else {
+                    key: value
+                    for key, value in config.items()
+                    if key not in ("peer_open_id", "conversation_id", "peer_label")
+                }
+            )
+            settings.write_text(json.dumps({"mode": "review", "values": values | overrides}))
             secrets.write_text("{}")
             settings.chmod(0o600)
             secrets.chmod(0o600)
@@ -76,7 +85,11 @@ def test_connector_entry_matches_sources():
         timeout=10,
     )
     assert MANIFEST["protocol_version"] == MANIFEST["manifest_version"] == 1
-    assert not MANIFEST["auto_reply"]
+    assert not MANIFEST["auto_reply"] and MANIFEST["contact_discovery"]
+    assert not any(field.get("required", True) for field in MANIFEST["fields"])
+    assert [field["id"] for field in MANIFEST["fields"] if field.get("auto_fill")] == [
+        "profile"
+    ]
 
 
 async def test_probe_is_standalone_and_only_accepts_hello(managed):
@@ -97,7 +110,7 @@ async def test_probe_is_standalone_and_only_accepts_hello(managed):
 
 async def test_managed_check_reads_exact_conversation_without_starting_a_listener(managed):
     start, trace, config_dir = managed
-    pool, data = start("check", "check")
+    pool, data = start("check", "check", seeded=True)
     try:
         await pool.start()
         assert not trace.read_text()  # hello works before invoking DWS
@@ -125,7 +138,7 @@ async def test_managed_check_reads_exact_conversation_without_starting_a_listene
     finally:
         await pool.close()
     save(config_dir, "conversation.json", "changed-conversation")
-    other, _ = start("check", "wrong-conversation")
+    other, _ = start("check", "wrong-conversation", seeded=True)
     try:
         with pytest.raises(ShimError, match="UNKNOWN_BINDING"):
             await other.list_bindings()
@@ -135,12 +148,12 @@ async def test_managed_check_reads_exact_conversation_without_starting_a_listene
 
 async def test_run_preserves_binding_and_ledger_and_requires_approval(managed):
     start, _, config_dir = managed
-    checker, _ = start("check", "check")
+    checker, _ = start("check", "check", seeded=True)
     try:
         [expected] = await checker.list_bindings()
     finally:
         await checker.close()
-    pool, data = start("run", "run")
+    pool, data = start("run", "run", seeded=True)
     try:
         [binding] = await pool.list_bindings()
         assert binding == expected
@@ -160,7 +173,7 @@ async def test_run_preserves_binding_and_ledger_and_requires_approval(managed):
         assert (data / "dws-shim.sqlite3").is_file()
     finally:
         await pool.close()
-    restarted, _ = start("run", "run")
+    restarted, _ = start("run", "run", seeded=True)
     try:
         assert await restarted.list_bindings() == [expected]
         assert not sent(config_dir)
@@ -174,6 +187,7 @@ async def test_ginno_installs_and_activates_the_managed_connector(
     git_module = pytest.importorskip("ginno_runtime.delegated_chat.connector_git")
     host_module = pytest.importorskip("ginno_runtime.delegated_chat.connectors")
     contract = pytest.importorskip("ginno_runtime.delegated_chat.connector_contract")
+    coordinator = pytest.importorskip("ginno_runtime.delegated_chat.coordinator")
     start, trace, config_dir = managed
     _, data = start("check", "settings")
     settings = json.loads((data.parent / "config.json").read_text())
@@ -226,10 +240,29 @@ async def test_ginno_installs_and_activates_the_managed_connector(
     monkeypatch.setattr(git_module, "_git", local_git)
     ginno_home = tmp_path / "ginno"
     ginno_home.mkdir()
-    pool = host_module.ShimPool(ginno_home / "delegated-chat-shims.json", noop, noop)
+
+    class Driver:
+        async def run(self, _context, refresh, _emit):
+            current = await refresh()
+            return {
+                "action": "reply",
+                "text": "模拟首句",
+                "evidence": [],
+                "covered_ids": [],
+                "covered_revision": current["revision"],
+            }
+
+    pool = host_module.ShimPool(
+        ginno_home / "delegated-chat-shims.json",
+        lambda *args: service.on_shim_event(*args),
+        lambda *args: service.on_shim_disconnect(*args),
+    )
+    service = coordinator.DelegatedChatService(
+        ginno_home / "host.sqlite3", pool, Driver(), quiet_seconds=0
+    )
 
     async def ensure_pool():
-        await pool.start()
+        await service.start()
         return pool
 
     manager = host_module.ConnectorManager(
@@ -242,6 +275,7 @@ async def test_ginno_installs_and_activates_the_managed_connector(
                 await asyncio.sleep(0.02)
         assert job.stages == dict.fromkeys(("clone", "manifest", "protocol"), "passed"), job
         assert job.plugin_id == MANIFEST["id"] and not trace.read_text()
+        settings["values"].pop("profile")
         config = contract.ConnectorConfig(revision=0, **settings)
         result = await manager.test(job.plugin_id, config)
         assert result.ok and result.stages == {
@@ -250,9 +284,228 @@ async def test_ginno_installs_and_activates_the_managed_connector(
         }
         view = await manager.save(job.plugin_id, config)
         assert view.status == "online" and view.revision == 1
-        [binding] = await pool.list_bindings()
-        assert binding["instance_id"] == view.instance_id
-        assert not pool.contact_sources() and not sent(config_dir)
+        generation = view.instance_id.rsplit(":", 1)[1]
+        saved_file = manager.root / job.plugin_id / generation / "config.json"
+        assert json.loads(saved_file.read_text())["values"]["profile"] == BINDING["profile"]
+        assert [json.loads(line) for line in trace.read_text().splitlines()].count(
+            ["profile", "list"]
+        ) == 2
+        # Later calls still pass the saved profile explicitly when the default changes.
+        save(config_dir, "profiles.json", {"profiles": []})
+        assert await pool.list_bindings() == []
+        assert pool.contact_sources() == [view.instance_id]
+        assert (
+            view.values["profile"] == BINDING["profile"] and "peer_open_id" not in view.values
+        )
+        save(
+            config_dir,
+            "direct-chats.json",
+            {"open-second": {"openConversationId": "direct-second", "singleChat": True}},
+        )
+        save(
+            config_dir,
+            "directory.json",
+            {
+                "同事": [
+                    {"openDingTalkId": "open-peer", "userId": "1001", "name": "同事甲"},
+                    {"openDingTalkId": "open-second", "userId": "1002", "name": "同事乙"},
+                ]
+            },
+        )
+        contacts = await pool.discover_contacts("同事")
+        bindings = [
+            await pool.bind_contact(view.instance_id, row["contact_ref"]) for row in contacts
+        ]
+        owner = {"project_slug": "default", "session_id": "owner-fixture"}
+        requests = [
+            dict(
+                owner,
+                request_id=f"create-{index}",
+                instance_id=view.instance_id,
+                binding_ref=binding["binding_ref"],
+                goal="联调",
+                scope="仅测试",
+            )
+            for index, binding in enumerate(bindings)
+        ]
+        mandates = await asyncio.gather(*(service.create(**request) for request in requests))
+        assert {mandate["peer_label"] for mandate in mandates} == {"同事甲", "同事乙"}
+        async with asyncio.timeout(8):
+            while True:
+                snapshots = [await service.get(mandate["id"], **owner) for mandate in mandates]
+                if all(snapshot["phase"] == "ready" for snapshot in snapshots):
+                    break
+                await asyncio.sleep(0.02)
+        with pytest.raises(
+            coordinator.DelegatedChatConflict, match="binding already has an active mandate"
+        ):
+            await service.create(**(requests[0] | {"request_id": "duplicate-for-one-chat"}))
+        assert not sent(config_dir)
     finally:
         await manager.close()
+        await service.close()
+
+
+async def test_account_selects_two_chats_with_independent_cursors_and_sends(managed):
+    start, _, config_dir = managed
+    pool, _ = start("run", "multiple")
+    chat_rows = [
+        ("open-peer", "direct-chat", "sub-1", "同事甲", "1001"),
+        ("open-second", "direct-second", "sub-open-second", "同事乙", "1002"),
+    ]
+    contacts = [
+        {"openDingTalkId": peer, "userId": user, "name": label}
+        for peer, _, _, label, user in chat_rows
+    ]
+    save(
+        config_dir,
+        "directory.json",
+        {"同事": contacts, "同事甲": contacts[:1], "同事乙": contacts[1:]},
+    )
+    save(
+        config_dir,
+        "direct-chats.json",
+        {"open-second": {"openConversationId": "direct-second", "singleChat": True}},
+    )
+    save(
+        config_dir,
+        "recent.json",
+        {
+            "complete": True,
+            "conversations": [
+                {"type": "direct", "conversationId": "direct-chat", "name": "同事甲"},
+                {"type": "group", "conversationId": "not-direct", "name": "测试群"},
+            ],
+        },
+    )
+    try:
+        assert await pool.list_bindings() == []
+        [recent] = (await pool.exchange("contacts.list", {"query": ""}))["contacts"]
+        candidates = (await pool.exchange("contacts.list", {"query": "同事"}))["contacts"]
+        first, second, duplicate = await asyncio.gather(
+            *(
+                pool.exchange(
+                    "contacts.bind",
+                    {
+                        "contact_ref": contact["contact_ref"],
+                    },
+                )
+                for contact in (recent, candidates[1], candidates[0])
+            )
+        )
+        assert first == duplicate
+        refs = [item["binding"]["binding_ref"] for item in (first, second)]
+        assert len(set(refs)) == 2
+        for ref in refs:
+            assert await pool.exchange("sync.head", {"binding_ref": ref}) == {"cursor": 0}
+            assert await pool.exchange("sync.open", {"binding_ref": ref, "after": 0}) == {
+                "head": 0
+            }
+            assert (await next_event(pool.events, "sync.ready"))["binding_ref"] == ref
+        assert not sent(config_dir)
+        details = {}
+        for (peer, conversation, sub_id, label, _user), ref in zip(chat_rows, refs):
+            message_id = "from-" + peer
+            details[message_id] = {
+                "messageId": message_id,
+                "conversationId": conversation,
+                "senderId": peer,
+                "text": label,
+                "messageType": "text",
+            }
+        save(config_dir, "details.json", details)
+        for peer, conversation, sub_id, label, _ in chat_rows:
+            frame = {
+                "type": "user_im_message_receive_o2o",
+                "subscribe_id": sub_id,
+                "conversation_id": conversation,
+                "sender_open_dingtalk_id": peer,
+                "message_id": "from-" + peer,
+                "content": label,
+            }
+            path = "events.jsonl" if peer == "open-peer" else f"events-{peer}.jsonl"
+            (config_dir / path).write_text(json.dumps(frame) + "\n")
+        frames = [await next_event(pool.events, "message") for _ in refs]
+        assert {
+            (frame["binding_ref"], frame["cursor"], frame["data"]["text"]) for frame in frames
+        } == {(ref, 1, row[3]) for ref, row in zip(refs, chat_rows)}
+        for ref, row in zip(refs, chat_rows):
+            params = {
+                "binding_ref": ref,
+                "send_key": "reply-" + row[0],
+                "text": "回复" + row[3],
+            }
+            assert (await pool.exchange("send.submit", params))[
+                "reason_code"
+            ] == "CONFIRMATION_REQUIRED"
+            assert await pool.exchange("sync.ack", {"binding_ref": ref, "cursor": 1}) == {
+                "acked": 1
+            }
+            result = await pool.exchange("send.submit", {**params, "approved_cursor": 1})
+            assert result["state"] == "accepted"
+            assert (await next_event(pool.events, "send.receipt"))["binding_ref"] == ref
+        assert [
+            json.loads(line)
+            for line in (config_dir / "delivery-targets.jsonl").read_text().splitlines()
+        ] == [
+            ["reply-open-peer", "open-peer"],
+            ["reply-open-second", "open-second"],
+        ]
+    finally:
+        await pool.close()
+    restarted, _ = start("run", "multiple")
+    try:
+        assert {row["binding_ref"] for row in await restarted.list_bindings()} == set(refs)
+        assert len(sent(config_dir)) == 2
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.parametrize(
+    "selection,expected",
+    [
+        ("unique", None),
+        ("current_organization", None),
+        ("no_login", "AUTH_REQUIRED"),
+        ("ambiguous", "ACCOUNT_SELECTION_REQUIRED"),
+    ],
+)
+async def test_managed_check_can_use_the_cli_default(managed, selection, expected):
+    start, trace, config_dir = managed
+    chosen = {
+        "profile": "org:self-user",
+        "corpId": "org",
+        "userId": "self-user",
+        "isCurrent": True,
+        "isOrgCurrent": True,
+    }
+    other = {"profile": "other:user", "corpId": "other", "userId": "user", "isOrgCurrent": True}
+    profiles = {
+        "unique": {"profiles": [chosen]},
+        "current_organization": {
+            "currentProfile": chosen["profile"],
+            "profiles": [other, chosen],
+        },
+        "no_login": {"profiles": []},
+        "ambiguous": {"profiles": [chosen, other]},
+    }
+    save(config_dir, "profiles.json", profiles[selection])
+    pool, data = start("check", "auto", profile="")
+    try:
+        await pool.start()
+        if expected:
+            with pytest.raises(ShimError, match=expected):
+                await pool.exchange("bindings.list", {})
+            assert [json.loads(line) for line in trace.read_text().splitlines()] == [
+                ["--version"],
+                ["profile", "list"],
+            ]
+        else:
+            assert await pool.exchange("bindings.list", {}) == {
+                "bindings": [],
+                "resolved_values": {"profile": chosen["profile"]},
+            }
+            assert await pool.exchange("contacts.list", {"query": ""}) == {"contacts": []}
+        assert not list(data.iterdir()) and not sent(config_dir)
+    finally:
         await pool.close()
