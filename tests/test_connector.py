@@ -34,7 +34,17 @@ def managed(tmp_path):
     trace = config_dir / "invocations.jsonl"
     trace.touch()
     fake = tmp_path / "dws"
-    fake.write_text(f"#!{sys.executable}\n{FAKE_DWS}", encoding="utf-8")
+    # Profile metadata can be read with either HOME, but DWS may resolve
+    # its login credentials relative to the system user's home directory.
+    home_check = """import os
+import pwd
+import sys
+
+if sys.argv[3:5] == ['auth', 'status'] and os.environ['HOME'] != pwd.getpwuid(os.getuid()).pw_dir:
+    print('{"authenticated": false}')
+    sys.exit(0)
+"""
+    fake.write_text(f"#!{sys.executable}\n{home_check}{FAKE_DWS}", encoding="utf-8")
     fake.chmod(0o700)
     config = {
         key: BINDING[key]

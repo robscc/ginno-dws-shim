@@ -1915,8 +1915,8 @@ def load_connector_config(
     ):
         raise DwsError("INVALID_CONFIG")
     values = {key: value.strip() for key, value in values.items()}
-    # Ginno uses a private HOME for the managed subprocess. DWS can read the
-    # operator's existing login through its documented config-dir override.
+    # Keep the connector's private HOME. DWS needs the real HOME for its
+    # credential storage even when DWS_CONFIG_DIR points to the right profile.
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     raw_config = values.get("dws_config_dir")
     dws_config = _configured_path(raw_config) if raw_config else home / ".dws"
@@ -1937,7 +1937,7 @@ def load_connector_config(
     )
     if executable is None:
         raise DwsError("DWS_UNAVAILABLE")
-    env = {**os.environ, "DWS_CONFIG_DIR": str(dws_config)}
+    env = {**os.environ, "HOME": str(home), "DWS_CONFIG_DIR": str(dws_config)}
     return DwsClient(executable, values.get("profile", ""), env=env), values
 
 
