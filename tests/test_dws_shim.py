@@ -34,7 +34,7 @@ args = sys.argv[1:]
 trace = root/'invocations.jsonl'
 if trace.is_file():
     with trace.open('a') as log:
-        log.write(json.dumps(args if args == ['--version'] else args[2:4])+'\n')
+        log.write(json.dumps(args[:2] if args == ['--version'] or args[:2] == ['profile', 'list'] else args[2:4])+'\n')
 
 def out(data):
     print(json.dumps(data, ensure_ascii=False), flush=True)
@@ -49,10 +49,14 @@ def arg(name):
 if args == ['--version']:
     print('dws version v1.0.69 (fixture)')
     sys.exit(0)
+if args == ['profile', 'list', '--format', 'json']:
+    out(load('profiles.json', {'success': True, 'currentProfile': 'org:self-user', 'profiles': [
+        {'profile': 'org:self-user', 'corpId': 'org', 'userId': 'self-user', 'isCurrent': True, 'isOrgCurrent': True},
+    ]}))
+    sys.exit(0)
 assert args[:2] == ['--profile', 'org:self-user'], args
 args = args[2:]
 method = tuple(args[:2])
-stream = root/'events.jsonl'
 if method == ('auth', 'status'):
     assert '--readonly' in args
     out({'authenticated':load('auth.json', True),'corp_id':'org','user_id':'self-user'})
@@ -89,9 +93,13 @@ elif method == ('chat', '+conversation-info'):
     result = {'openConversationId':load('conversation.json','direct-chat'),'singleChat':True} if peer == 'open-peer' else load('direct-chats.json', {})[peer]
     out({'success':True,'result':{'conversationInfo':result}})
 elif method == ('event', 'consume'):
-    assert args[2] == 'user_im_message_receive_o2o' and arg('--open-dingtalk-id') == 'open-peer'
+    peer = arg('--open-dingtalk-id')
+    assert args[2] == 'user_im_message_receive_o2o'
+    assert peer == 'open-peer' or peer in load('direct-chats.json', {})
     assert '--flatten' in args and arg('--format') == 'ndjson'
-    print('[event] ready event_key=user_im_message_receive_o2o bus_pid=314 subscribe_id=sub-1',file=sys.stderr,flush=True)
+    stream = root/('events.jsonl' if peer == 'open-peer' else f'events-{peer}.jsonl')
+    sub_id = 'sub-1' if peer == 'open-peer' else f'sub-{peer}'
+    print(f'[event] ready event_key=user_im_message_receive_o2o bus_pid=314 subscribe_id={sub_id}',file=sys.stderr,flush=True)
     print('[event] transport {"state":"idle","source":"inferred","observed":true,"reconnect_count":0}',file=sys.stderr,flush=True)
     position = 0
     while True:
@@ -112,29 +120,36 @@ elif method == ('chat', '+messages-mget'):
     out({'contractVersion':'im.message-list.v1','messagesComplete':wanted in rows,
          'messages':[rows[wanted]] if wanted in rows else [],'notFoundCount':0 if wanted in rows else 1})
 elif method == ('chat', '+chat-messages'):
-    assert arg('--open-dingtalk-id') == 'open-peer' and '--page-all' in args and arg('--order') == 'asc'
-    assert arg('--start') < arg('--end')
+    peer = arg('--open-dingtalk-id')
+    assert peer == 'open-peer' or peer in load('direct-chats.json', {})
+    assert '--page-all' in args and arg('--order') == 'asc' and arg('--start') < arg('--end')
+    history = 'history.json' if peer == 'open-peer' else f'history-{peer}.json'
     out({'contractVersion':'im.message-list.v1','complete':True,'paginationKnown':True,
-         'hasMore':False,'failures':[],'messages':load('history.json',[])})
+         'hasMore':False,'failures':[],'messages':load(history,[])})
 elif method == ('chat', '+messages-send'):
-    assert arg('--as') == 'user' and arg('--open-dingtalk-id') == 'open-peer'
+    peer = arg('--open-dingtalk-id')
+    assert arg('--as') == 'user' and (peer == 'open-peer' or peer in load('direct-chats.json', {}))
     assert arg('--msg-type') == 'text' and arg('--text') == '-' and '--body-stdin' in args
     text = sys.stdin.buffer.read().decode()
     key = arg('--idempotency-key')
     if '--dry-run' in args:
         assert '--yes' not in args
-        out({'executed':False,'actions':[{'tool':'send_personal_message','identity':'user','arguments':{'receiverOpenDingTalkId':'open-peer','uuid':key,
+        out({'executed':False,'actions':[{'tool':'send_personal_message','identity':'user','arguments':{'receiverOpenDingTalkId':peer,'uuid':key,
              'msgType':'text','content':json.dumps({'content':text.strip()})}}]})
     else:
         assert '--yes' in args
         with (root/'sent.jsonl').open('a') as file:
             file.write(json.dumps([key,text])+'\n')
+        with (root/'delivery-targets.jsonl').open('a') as file:
+            file.write(json.dumps([key, peer])+'\n')
         mode = load('send-mode.json','accepted')
         if mode == 'lost':
             sys.exit(2)
         if mode == 'early_echo':
             time.sleep(1)
-        ref = {'openMessageId':'message-'+key, 'openConversationId':'direct-chat'}
+        conversation = ('direct-chat' if peer == 'open-peer'
+                        else load('direct-chats.json', {})[peer]['openConversationId'])
+        ref = {'openMessageId':'message-'+key, 'openConversationId':conversation}
         receipt = {'contractVersion':'im.message-send-receipt.v1','openTaskId':'task-'+key,
                    'readyForMessageActions':mode == 'accepted'}
         if mode == 'accepted':

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from dws_client import Binding, DwsClient, DwsError, _payload, stable_id
+from dws_client import Account, Binding, DwsClient, DwsError, _payload, stable_id
 
 _MAX_RESULTS = 20
 _MAX_CANDIDATES = 256
@@ -35,7 +35,7 @@ def _label(value: object) -> bool:
 
 
 class ContactDirectory:
-    def __init__(self, client: DwsClient, account: Binding):
+    def __init__(self, client: DwsClient, account: Account):
         self.client = client
         self.account = account
         self.candidates: dict[str, tuple[float, Contact]] = {}

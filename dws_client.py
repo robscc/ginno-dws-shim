@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from contextlib import suppress
@@ -52,6 +53,14 @@ class DwsError(Exception):
 
 
 @dataclass(frozen=True)
+class Account:
+    profile: str
+    self_user_id: str
+    account_label: str
+    self_open_id: str | None = None
+
+
+@dataclass(frozen=True)
 class Binding:
     binding_ref: str
     profile: str
@@ -61,6 +70,17 @@ class Binding:
     account_label: str
     peer_label: str
     self_open_id: str | None = None
+
+    @property
+    def account(self) -> Account:
+        return Account(self.profile, self.self_user_id, self.account_label, self.self_open_id)
+
+    @classmethod
+    def for_peer(cls, account: Account, peer: str, conversation: str, label: str) -> Binding:
+        identity = json.dumps([account.profile, account.self_user_id, peer, conversation], separators=(",", ":"))
+        ref = "dws:" + hashlib.sha256(identity.encode()).hexdigest()
+        return cls(ref, account.profile, account.self_user_id, peer, conversation,
+                   account.account_label, label, account.self_open_id)
 
     def public(self):
         return {
@@ -316,9 +336,10 @@ class DwsClient:
         return version
 
     async def json(self, *args, body=None, timeout=6) -> dict:
-        code, stdout, stderr = await self._run(
-            self.argv(*args, "--format", "json"), body=body, timeout=timeout
-        )
+        return await self._json_command(self.argv(*args, "--format", "json"), body=body, timeout=timeout)
+
+    async def _json_command(self, argv, *, body=None, timeout=6) -> dict:
+        code, stdout, stderr = await self._run(argv, body=body, timeout=timeout)
         try:
             payload = decode(stdout or (stderr if code else b""))
         except ValueError:
@@ -331,6 +352,38 @@ class DwsClient:
         ):
             raise _error(payload)
         return payload
+
+    async def current_profile(self) -> str:
+        raw = await self._json_command((self.executable, "profile", "list", "--format", "json"))
+        payload = _payload(raw, "profiles")
+        rows = payload["profiles"]
+        if not isinstance(rows, list):
+            raise DwsError("UNVERIFIED_DWS_RESPONSE")
+        if not rows:
+            raise DwsError("AUTH_REQUIRED")
+        available = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise DwsError("UNVERIFIED_DWS_RESPONSE")
+            selector, corp, user = row.get("profile"), row.get("corpId"), row.get("userId")
+            if (not stable_id(corp) or not stable_id(user) or ":" in corp or ":" in user
+                    or selector != f"{corp}:{user}" or selector in available):
+                raise DwsError("UNVERIFIED_DWS_RESPONSE")
+            available[selector] = row
+        if len(available) == 1:
+            return next(iter(available))
+        defaults = [row for row in rows if row.get("isOrgCurrent") is True]
+        current = payload.get("currentProfile")
+        if current:
+            if not isinstance(current, str) or current not in available:
+                raise DwsError("ACCOUNT_SELECTION_REQUIRED")
+            organization = available[current]["corpId"]
+            defaults = [row for row in defaults if row["corpId"] == organization]
+            if len(defaults) == 1 and defaults[0]["profile"] == current and defaults[0].get("isCurrent") is True:
+                return current
+        elif len(defaults) == 1:
+            return defaults[0]["profile"]
+        raise DwsError("ACCOUNT_SELECTION_REQUIRED")
 
     async def authorize(self, self_user_id: str) -> None:
         # The CLI opens the official browser flow and owns its loopback callback.

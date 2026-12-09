@@ -67,6 +67,14 @@ class DwsError(Exception):
 
 
 @dataclass(frozen=True)
+class Account:
+    profile: str
+    self_user_id: str
+    account_label: str
+    self_open_id: str | None = None
+
+
+@dataclass(frozen=True)
 class Binding:
     binding_ref: str
     profile: str
@@ -76,6 +84,17 @@ class Binding:
     account_label: str
     peer_label: str
     self_open_id: str | None = None
+
+    @property
+    def account(self) -> Account:
+        return Account(self.profile, self.self_user_id, self.account_label, self.self_open_id)
+
+    @classmethod
+    def for_peer(cls, account: Account, peer: str, conversation: str, label: str) -> Binding:
+        identity = json.dumps([account.profile, account.self_user_id, peer, conversation], separators=(",", ":"))
+        ref = "dws:" + hashlib.sha256(identity.encode()).hexdigest()
+        return cls(ref, account.profile, account.self_user_id, peer, conversation,
+                   account.account_label, label, account.self_open_id)
 
     def public(self):
         return {
@@ -331,9 +350,10 @@ class DwsClient:
         return version
 
     async def json(self, *args, body=None, timeout=6) -> dict:
-        code, stdout, stderr = await self._run(
-            self.argv(*args, "--format", "json"), body=body, timeout=timeout
-        )
+        return await self._json_command(self.argv(*args, "--format", "json"), body=body, timeout=timeout)
+
+    async def _json_command(self, argv, *, body=None, timeout=6) -> dict:
+        code, stdout, stderr = await self._run(argv, body=body, timeout=timeout)
         try:
             payload = decode(stdout or (stderr if code else b""))
         except ValueError:
@@ -346,6 +366,38 @@ class DwsClient:
         ):
             raise _error(payload)
         return payload
+
+    async def current_profile(self) -> str:
+        raw = await self._json_command((self.executable, "profile", "list", "--format", "json"))
+        payload = _payload(raw, "profiles")
+        rows = payload["profiles"]
+        if not isinstance(rows, list):
+            raise DwsError("UNVERIFIED_DWS_RESPONSE")
+        if not rows:
+            raise DwsError("AUTH_REQUIRED")
+        available = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise DwsError("UNVERIFIED_DWS_RESPONSE")
+            selector, corp, user = row.get("profile"), row.get("corpId"), row.get("userId")
+            if (not stable_id(corp) or not stable_id(user) or ":" in corp or ":" in user
+                    or selector != f"{corp}:{user}" or selector in available):
+                raise DwsError("UNVERIFIED_DWS_RESPONSE")
+            available[selector] = row
+        if len(available) == 1:
+            return next(iter(available))
+        defaults = [row for row in rows if row.get("isOrgCurrent") is True]
+        current = payload.get("currentProfile")
+        if current:
+            if not isinstance(current, str) or current not in available:
+                raise DwsError("ACCOUNT_SELECTION_REQUIRED")
+            organization = available[current]["corpId"]
+            defaults = [row for row in defaults if row["corpId"] == organization]
+            if len(defaults) == 1 and defaults[0]["profile"] == current and defaults[0].get("isCurrent") is True:
+                return current
+        elif len(defaults) == 1:
+            return defaults[0]["profile"]
+        raise DwsError("ACCOUNT_SELECTION_REQUIRED")
 
     async def authorize(self, self_user_id: str) -> None:
         # The CLI opens the official browser flow and owns its loopback callback.
@@ -594,7 +646,7 @@ def _label(value: object) -> bool:
 
 
 class ContactDirectory:
-    def __init__(self, client: DwsClient, account: Binding):
+    def __init__(self, client: DwsClient, account: Account):
         self.client = client
         self.account = account
         self.candidates: dict[str, tuple[float, Contact]] = {}
@@ -1128,7 +1180,8 @@ def load_config(path: Path) -> tuple[list[Binding], bool]:
         raise DwsError("INVALID_CONFIG") from None
 
 
-def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False) -> dict:
+def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False,
+                 contact_authorization: bool = False) -> dict:
     versions = params.get("versions")
     if not isinstance(versions, list) or not any(type(item) is int and item == 1 for item in versions):
         raise DwsError("INCOMPATIBLE_VERSION")
@@ -1141,7 +1194,9 @@ def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool =
         "requires_confirmation": True,
     }
     if contacts:
-        capabilities.update(contact_discovery=True, contact_authorization=True)
+        capabilities["contact_discovery"] = True
+    if contact_authorization:
+        capabilities["contact_authorization"] = True
     return {"version": 1, "capabilities": capabilities}
 
 
@@ -1339,15 +1394,14 @@ class Shim:
         writer,
         *,
         receipt_lookup: bool,
-        contacts: bool = True,
+        account: Account | None = None,
     ):
         self.client = client
-        self.account = bindings[0]
+        self.account = account or bindings[0].account
+        self.managed = account is not None
         self.directory = ContactDirectory(client, self.account)
         self.authorization = asyncio.Lock()
-        self.contacts = contacts
-        saved = store.contacts(self.account.profile) if contacts else []
-        self.saved = {row.binding_ref: row for row in saved}
+        self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
         self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
         self.writer = writer
@@ -1431,14 +1485,7 @@ class Shim:
             if known.self_open_id not in (None, self_id):
                 raise DwsError("CONTACT_UNVERIFIED")
             return {"binding": known.public()}
-        binding = replace(
-            self.account,
-            binding_ref="dws:" + uuid4().hex,
-            peer_open_id=contact.peer_id,
-            peer_label=contact.name,
-            conversation_id=cid,
-            self_open_id=self_id,
-        )
+        binding = Binding.for_peer(replace(self.account, self_open_id=self_id), contact.peer_id, cid, contact.name)
         self.store.save_contact(binding)
         self.saved[binding.binding_ref] = self.bindings[binding.binding_ref] = binding
         self.validated[binding.binding_ref] = binding
@@ -1674,16 +1721,17 @@ class Shim:
 
     async def request(self, request_id, method, params):
         if method == "hello":
-            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=self.contacts)
+            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=True,
+                                  contact_authorization=not self.managed)
             self.negotiated = True
             return result
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
-        if method.startswith("contacts.") and not self.contacts:
-            raise DwsError("UNSUPPORTED")
         if method == "contacts.authorize":
+            if self.managed:
+                raise DwsError("UNSUPPORTED")
             if params:
                 raise DwsError("INVALID_ARGUMENT")
             if self.authorization.locked():
@@ -1785,7 +1833,7 @@ async def run(args, bindings, lookup, store):
     await serve_shim(client, bindings, store, receipt_lookup=lookup)
 
 
-async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts: bool = True):
+async def serve_shim(client, bindings, store, *, receipt_lookup: bool, account: Account | None = None):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES - 1)
     input_transport, _ = await loop.connect_read_pipe(
@@ -1796,7 +1844,7 @@ async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts:
     )
     writer = asyncio.StreamWriter(output_transport, protocol, None, loop)
     try:
-        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, contacts=contacts)
+        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, account=account)
         await shim.run(reader)
     finally:
         input_transport.close()
@@ -1858,8 +1906,15 @@ def main():
 
 # --- dws_connector.py ---
 
-_REQUIRED_FIELDS = {"profile", "peer_open_id", "conversation_id"}
-_FIELDS = _REQUIRED_FIELDS | {"account_label", "peer_label", "dws_path", "dws_config_dir"}
+_FIELDS = {
+    "profile",
+    "account_label",
+    "dws_path",
+    "dws_config_dir",
+    "peer_open_id",
+    "conversation_id",
+    "peer_label",
+}
 _HISTORY_WINDOW_MS = 5 * 60 * 1000
 
 
@@ -1878,41 +1933,21 @@ def _configured_path(value: str) -> Path:
     return path
 
 
-def load_connector_config(config_path: Path, secrets_path: Path) -> tuple[DwsClient, Binding]:
+def load_connector_config(
+    config_path: Path, secrets_path: Path
+) -> tuple[DwsClient, dict[str, str]]:
     config = _read_connector_json(config_path)
     values = config.get("values")
     if (
         set(config) != {"mode", "values"}
         or config["mode"] != "review"
         or not isinstance(values, dict)
-        or not _REQUIRED_FIELDS <= values.keys() <= _FIELDS
+        or values.keys() - _FIELDS
         or not all(isinstance(value, str) for value in values.values())
         or _read_connector_json(secrets_path)
     ):
         raise DwsError("INVALID_CONFIG")
     values = {key: value.strip() for key, value in values.items()}
-    profile = values["profile"]
-    corp, _, user = profile.partition(":")
-    peer, conversation = values["peer_open_id"], values["conversation_id"]
-    if not all(stable_id(value) for value in (corp, user, peer, conversation)) or ":" in user:
-        raise DwsError("INVALID_CONFIG")
-    account_label = values.get("account_label") or "钉钉 DWS"
-    peer_label = values.get("peer_label") or peer[:200]
-    if not all(
-        len(label) <= 200 and label.isprintable() for label in (account_label, peer_label)
-    ):
-        raise DwsError("INVALID_CONFIG")
-    identity = json.dumps([profile, user, peer, conversation], separators=(",", ":"))
-    binding = Binding(
-        "dws:" + hashlib.sha256(identity.encode()).hexdigest(),
-        profile,
-        user,
-        peer,
-        conversation,
-        account_label,
-        peer_label,
-    )
-
     # Ginno uses a private HOME for the managed subprocess. DWS can read the
     # operator's existing login through its documented config-dir override.
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -1936,47 +1971,100 @@ def load_connector_config(config_path: Path, secrets_path: Path) -> tuple[DwsCli
     if executable is None:
         raise DwsError("DWS_UNAVAILABLE")
     env = {**os.environ, "DWS_CONFIG_DIR": str(dws_config)}
-    return DwsClient(executable, profile, env=env), binding
+    return DwsClient(executable, values.get("profile", ""), env=env), values
 
 
-async def readonly_connector(client: DwsClient | None = None, binding: Binding | None = None):
+def configured_account(profile: str, values: dict[str, str]) -> tuple[Account, list[Binding]]:
+    corp, _, user = profile.partition(":")
+    if not stable_id(corp) or not stable_id(user) or ":" in user:
+        raise DwsError("INVALID_CONFIG")
+    account_label = values.get("account_label") or "钉钉 DWS"
+    if len(account_label) > 200 or not account_label.isprintable():
+        raise DwsError("INVALID_CONFIG")
+    account = Account(profile, user, account_label)
+    bindings = []
+    # A fixed connector upgraded in place retains its seed and original reference.
+    peer = values.get("peer_open_id", "")
+    conversation = values.get("conversation_id", "")
+    if peer or conversation:
+        label = values.get("peer_label") or peer[:200]
+        if (
+            not stable_id(peer)
+            or not stable_id(conversation)
+            or len(label) > 200
+            or not label.isprintable()
+        ):
+            raise DwsError("INVALID_CONFIG")
+        bindings.append(Binding.for_peer(account, peer, conversation, label))
+    return account, bindings
+
+
+async def readonly_connector(config_files: tuple[Path, Path] | None = None):
     negotiated = False
-    verified = None
+    verified: dict[str, Binding] = {}
+    directory = None
     while raw := sys.stdin.buffer.readline(MAX_FRAME_BYTES + 1):
         request_id, method, params = read_request(raw)
         response = {"type": "response", "id": request_id}
         try:
             if method == "hello":
-                result = hello_result(params)
+                result = hello_result(params, contacts=True)
                 negotiated = True
             elif not negotiated:
                 raise DwsError("NOT_READY")
-            elif client is not None and binding is not None and method == "bindings.list":
-                verified = None
+            elif config_files is not None and method == "bindings.list":
+                directory = None
+                verified.clear()
                 if params:
                     raise DwsError("INVALID_ARGUMENT")
+                client, values = load_connector_config(*config_files)
                 await client.version()
-                own = await client.self_open_id(binding.self_user_id)
-                verified = await validate_binding(client, binding, own)
-                result = {"bindings": [verified.public()]}
-            elif client is not None and binding is not None and method == "sync.head":
-                if verified is None or params != {"binding_ref": verified.binding_ref}:
+                automatic = not client.profile
+                if automatic:
+                    if values.get("peer_open_id") or values.get("conversation_id"):
+                        raise DwsError("INVALID_CONFIG")
+                    client.profile = await client.current_profile()
+                account, bindings = configured_account(client.profile, values)
+                checked = ContactDirectory(client, account)
+                own = await checked.self_open_id()
+                for binding in bindings:
+                    verified[binding.binding_ref] = await validate_binding(client, binding, own)
+                directory = checked
+                result = {"bindings": [binding.public() for binding in verified.values()]}
+                if automatic:
+                    result["resolved_values"] = {"profile": account.profile}
+            elif directory is not None and method == "contacts.list":
+                if params != {"query": ""}:
+                    raise DwsError("INVALID_ARGUMENT")
+                result = await directory.list("")
+            elif directory is not None and method == "sync.head":
+                binding = (
+                    verified.get(params.get("binding_ref", ""))
+                    if isinstance(params.get("binding_ref"), str)
+                    else None
+                )
+                if binding is None or params.keys() != {"binding_ref"}:
                     raise DwsError("UNKNOWN_BINDING")
                 end = now_ms()
-                await client.history(verified, end - _HISTORY_WINDOW_MS, end)
+                await directory.client.history(binding, end - _HISTORY_WINDOW_MS, end)
                 result = {"cursor": 0}
             else:
                 raise DwsError("UNSUPPORTED")
             response.update(ok=True, result=result)
         except DwsError as exc:
-            response.update(ok=False, error={"code": exc.code, "message": exc.code})
+            code = (
+                "CLIENT_UNAVAILABLE"
+                if exc.code in ("DWS_UNAVAILABLE", "DWS_VERSION_UNSUPPORTED")
+                else exc.code
+            )
+            response.update(ok=False, error={"code": code, "message": code})
         sys.stdout.buffer.write(wire(response))
         sys.stdout.buffer.flush()
 
 
-async def run_connector(client: DwsClient, binding: Binding, store):
+async def run_connector(client: DwsClient, account: Account, bindings: list[Binding], store):
     await client.version()
-    await serve_shim(client, [binding], store, receipt_lookup=False, contacts=False)
+    await serve_shim(client, bindings, store, receipt_lookup=False, account=account)
 
 
 def connector_main() -> int:
@@ -2000,13 +2088,14 @@ def connector_main() -> int:
             return 0
         if not all(path is not None and path.is_absolute() for path in paths):
             raise DwsError("INVALID_CONFIG")
-        client, binding = load_connector_config(args.config, args.secrets)
         if args.operation == "check":
-            asyncio.run(readonly_connector(client, binding))
+            asyncio.run(readonly_connector((args.config, args.secrets)))
             return 0
+        client, values = load_connector_config(args.config, args.secrets)
+        account, bindings = configured_account(client.profile, values)
         return run_with_ledger(
             args.data_dir / "dws-shim.sqlite3",
-            lambda store: run_connector(client, binding, store),
+            lambda store: run_connector(client, account, bindings, store),
         )
     except (*_STOP_ERRORS, KeyError) as exc:
         print(f"DWS connector stopped ({error_code(exc)})", file=sys.stderr)

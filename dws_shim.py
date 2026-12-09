@@ -16,11 +16,11 @@ import time
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from uuid import uuid4
 
 from dws_client import (
     EVENT,
     MAX_FRAME_BYTES,
+    Account,
     Binding,
     DwsClient,
     DwsError,
@@ -95,7 +95,8 @@ def load_config(path: Path) -> tuple[list[Binding], bool]:
         raise DwsError("INVALID_CONFIG") from None
 
 
-def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False) -> dict:
+def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False,
+                 contact_authorization: bool = False) -> dict:
     versions = params.get("versions")
     if not isinstance(versions, list) or not any(type(item) is int and item == 1 for item in versions):
         raise DwsError("INCOMPATIBLE_VERSION")
@@ -108,7 +109,9 @@ def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool =
         "requires_confirmation": True,
     }
     if contacts:
-        capabilities.update(contact_discovery=True, contact_authorization=True)
+        capabilities["contact_discovery"] = True
+    if contact_authorization:
+        capabilities["contact_authorization"] = True
     return {"version": 1, "capabilities": capabilities}
 
 
@@ -306,15 +309,14 @@ class Shim:
         writer,
         *,
         receipt_lookup: bool,
-        contacts: bool = True,
+        account: Account | None = None,
     ):
         self.client = client
-        self.account = bindings[0]
+        self.account = account or bindings[0].account
+        self.managed = account is not None
         self.directory = ContactDirectory(client, self.account)
         self.authorization = asyncio.Lock()
-        self.contacts = contacts
-        saved = store.contacts(self.account.profile) if contacts else []
-        self.saved = {row.binding_ref: row for row in saved}
+        self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
         self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
         self.writer = writer
@@ -398,14 +400,7 @@ class Shim:
             if known.self_open_id not in (None, self_id):
                 raise DwsError("CONTACT_UNVERIFIED")
             return {"binding": known.public()}
-        binding = replace(
-            self.account,
-            binding_ref="dws:" + uuid4().hex,
-            peer_open_id=contact.peer_id,
-            peer_label=contact.name,
-            conversation_id=cid,
-            self_open_id=self_id,
-        )
+        binding = Binding.for_peer(replace(self.account, self_open_id=self_id), contact.peer_id, cid, contact.name)
         self.store.save_contact(binding)
         self.saved[binding.binding_ref] = self.bindings[binding.binding_ref] = binding
         self.validated[binding.binding_ref] = binding
@@ -641,16 +636,17 @@ class Shim:
 
     async def request(self, request_id, method, params):
         if method == "hello":
-            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=self.contacts)
+            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=True,
+                                  contact_authorization=not self.managed)
             self.negotiated = True
             return result
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
-        if method.startswith("contacts.") and not self.contacts:
-            raise DwsError("UNSUPPORTED")
         if method == "contacts.authorize":
+            if self.managed:
+                raise DwsError("UNSUPPORTED")
             if params:
                 raise DwsError("INVALID_ARGUMENT")
             if self.authorization.locked():
@@ -752,7 +748,7 @@ async def run(args, bindings, lookup, store):
     await serve_shim(client, bindings, store, receipt_lookup=lookup)
 
 
-async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts: bool = True):
+async def serve_shim(client, bindings, store, *, receipt_lookup: bool, account: Account | None = None):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES - 1)
     input_transport, _ = await loop.connect_read_pipe(
@@ -763,7 +759,7 @@ async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts:
     )
     writer = asyncio.StreamWriter(output_transport, protocol, None, loop)
     try:
-        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, contacts=contacts)
+        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, account=account)
         await shim.run(reader)
     finally:
         input_transport.close()
