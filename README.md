@@ -4,7 +4,17 @@
 
 支持**一个已登录的个人 OAuth 账号、用户选定的单聊和纯文本消息**。shim 把每条钉钉来信原样送给 Ginno，并按 Ginno 提交的固定收件人与正文发送。目标、口吻、连续来信合并、草稿批准与接管均由 Ginno 处理。适配器入口见 [dws_shim.py](dws_shim.py)。通用帧定义见 [Ginno shim v1 手册](https://github.com/robscc/ginno/blob/main/docs/delegated-chat-shim.md)。
 
-运行环境为 macOS 或 Linux、Python 3.11+ 和已登录的 `dws`。适配器使用 Python 标准库。Ginno 宿主需支持 `requires_confirmation` 和 `approved_cursor`。安装和账号绑定见第 2、5 节。
+运行环境为 macOS 或 Linux、Python 3.11+ 和已登录的 `dws`。适配器使用 Python 标准库，发送须逐条审批。可以在 Ginno 中从 Git 安装，也可以按第 5 节手工启动。
+
+## 从 Git 安装
+
+1. 在 Ginno 的「连接器」页面打开「代聊管理」，选择「从 Git 安装」，输入 `https://github.com/robscc/ginno-dws-shim.git`。
+2. 打开插件设置，填写已登录的 DWS `corpId:userId`、收件人的 `openDingTalkId` 和单聊的 `openConversationId`。第 2 节列出了核对方法。账号和联系人显示名可以选填。
+3. 点击「测试连接」核对账号、单聊和历史读取。通过后保存设置，从所属会话的「代聊委托」选择新绑定。
+
+插件从当前系统用户的已登录 DWS 配置目录 `~/.dws` 读取账号。可在设置中填写自定义 DWS 配置目录或可执行文件绝对路径。默认从 `~/.local/bin`、`~/.dws/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin` 查找 `dws`。需要重新授权时，在终端用该账号登录。每个托管插件配置绑定一条固定单聊，并使用 Ginno 提供的独立台账目录。手工版的联系人发现和授权入口见第 5 节。
+
+安装只探测本机的 JSONL 握手。连接测试读取指定账号、单聊及最近五分钟的历史。保存后，正式进程才可订阅来信和处理已审批的发送。
 
 ## 1. 已核实的 dws 能力
 
@@ -202,8 +212,10 @@ SQLite 保留来信、ACK 和发送结果。数据库文件名后追加 `.log` �
 ## 7. 开发验证
 
 ```sh
+python3 scripts/build_connector.py
+python3 scripts/build_connector.py --check
 uv run --locked --group test pytest
 uv run --locked --group test ruff check .
 ```
 
-本地测试通过替身 `dws` 验证 JSONL、持久化、逐条确认和回执。运行可选的 Ginno 宿主联调用例时，把 Ginno 的 `packages/runtime/src` 加入 `PYTHONPATH`，并用已安装 Ginno 测试依赖的 Python 执行 `python -m pytest`。
+安装器读取清单和 `connector/entry.py`。修改 `dws_*.py` 后重新生成入口并一起提交。本地测试将入口复制到独立目录，以 `python -I -S -B` 和最小环境运行，验证探测、只读检查、持久化与逐条确认。运行可选的 Ginno 宿主联调用例时，把 Ginno 的 `packages/runtime/src` 加入 `PYTHONPATH`，并用已安装 Ginno 测试依赖的 Python 执行 `python -m pytest`。
