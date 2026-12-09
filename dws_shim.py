@@ -15,11 +15,11 @@ import time
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from uuid import uuid4
 
 from dws_client import (
     EVENT,
     MAX_FRAME_BYTES,
+    Account,
     Binding,
     DwsClient,
     DwsError,
@@ -305,14 +305,12 @@ class Shim:
         writer,
         *,
         receipt_lookup: bool,
-        contacts: bool = True,
+        account: Account | None = None,
     ):
         self.client = client
-        self.account = bindings[0]
+        self.account = account or bindings[0].account
         self.directory = ContactDirectory(client, self.account)
-        self.contacts = contacts
-        saved = store.contacts(self.account.profile) if contacts else []
-        self.saved = {row.binding_ref: row for row in saved}
+        self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
         self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
         self.writer = writer
@@ -354,7 +352,7 @@ class Shim:
         return self.validated[binding.binding_ref]
 
     async def list_bindings(self):
-        own = await self.client.self_open_id(self.account.self_user_id)
+        own = await self.directory.self_open_id()
         saved = {
             (row.peer_open_id, row.conversation_id): row.public()
             for row in self.saved.values()
@@ -396,14 +394,7 @@ class Shim:
             if known.self_open_id not in (None, self_id):
                 raise DwsError("CONTACT_UNVERIFIED")
             return {"binding": known.public()}
-        binding = replace(
-            self.account,
-            binding_ref="dws:" + uuid4().hex,
-            peer_open_id=contact.peer_id,
-            peer_label=contact.name,
-            conversation_id=cid,
-            self_open_id=self_id,
-        )
+        binding = Binding.for_peer(replace(self.account, self_open_id=self_id), contact.peer_id, cid, contact.name)
         self.store.save_contact(binding)
         self.saved[binding.binding_ref] = self.bindings[binding.binding_ref] = binding
         self.validated[binding.binding_ref] = binding
@@ -639,15 +630,13 @@ class Shim:
 
     async def request(self, request_id, method, params):
         if method == "hello":
-            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=self.contacts)
+            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=True)
             self.negotiated = True
             return result
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
-        if method.startswith("contacts.") and not self.contacts:
-            raise DwsError("UNSUPPORTED")
         if method == "contacts.list":
             query = params.get("query", "")
             if (
@@ -696,6 +685,8 @@ class Shim:
                 return  # sync.open writes the response before replay.
             frame = dict(type="response", id=request_id, ok=True, result=result)
         except DwsError as error:
+            if method in ("bindings.list", "contacts.list", "contacts.bind"):
+                log.info("DWS %s failed (%s)", method, error.code)
             frame = dict(
                 type="response",
                 id=request_id,
@@ -739,7 +730,7 @@ async def run(args, bindings, lookup, store):
     await serve_shim(client, bindings, store, receipt_lookup=lookup)
 
 
-async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts: bool = True):
+async def serve_shim(client, bindings, store, *, receipt_lookup: bool, account: Account | None = None):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES - 1)
     input_transport, _ = await loop.connect_read_pipe(
@@ -750,7 +741,7 @@ async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts:
     )
     writer = asyncio.StreamWriter(output_transport, protocol, None, loop)
     try:
-        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, contacts=contacts)
+        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, account=account)
         await shim.run(reader)
     finally:
         input_transport.close()

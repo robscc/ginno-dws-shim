@@ -34,7 +34,7 @@ args = sys.argv[1:]
 trace = root/'invocations.jsonl'
 if trace.is_file():
     with trace.open('a') as log:
-        log.write(json.dumps(args if args == ['--version'] else args[2:4])+'\n')
+        log.write(json.dumps(args[:2] if args == ['--version'] or args[:2] == ['profile', 'list'] else args[2:4])+'\n')
 
 def out(data):
     print(json.dumps(data, ensure_ascii=False), flush=True)
@@ -49,10 +49,14 @@ def arg(name):
 if args == ['--version']:
     print('dws version v1.0.69 (fixture)')
     sys.exit(0)
+if args == ['profile', 'list', '--format', 'json']:
+    out(load('profiles.json', {'success': True, 'currentProfile': 'org:self-user', 'profiles': [
+        {'profile': 'org:self-user', 'corpId': 'org', 'userId': 'self-user', 'isCurrent': True, 'isOrgCurrent': True},
+    ]}))
+    sys.exit(0)
 assert args[:2] == ['--profile', 'org:self-user'], args
 args = args[2:]
 method = tuple(args[:2])
-stream = root/'events.jsonl'
 if method == ('auth', 'status'):
     assert '--readonly' in args
     out({'authenticated':load('auth.json', True),'corp_id':'org','user_id':'self-user'})
@@ -62,18 +66,35 @@ elif method == ('contact', 'user'):
         out({'success':True,'result':load('directory.json', {}).get(query, [])})
     else:
         assert args[2] == 'get-self'
+        with (root/'identity-checks').open('a') as log:
+            log.write('get-self\n')
+        if error := load('identity-error.json', None):
+            out({'error':error})
+            sys.exit(1)
         out({'success':True,'result':[{'orgEmployeeModel':{'userId':'self-user','corpId':'org','openDingTalkId':'open-self'}}]})
 elif method == ('chat', '+recent-conversations'):
     assert '.' not in arg('--start') and '.' not in arg('--end') and arg('--start') < arg('--end')
+    if error := load('recent-error.json', None):
+        with (root/'recent-attempts').open('a') as log:
+            log.write('recent\n')
+        out({'ok':False,'outcome':'failed','error':error})
+        sys.exit(5)
     out({'ok':True,'data':load('recent.json', {'complete':True,'conversations':[]})})
 elif method == ('chat', '+conversation-info'):
     peer = arg('--open-dingtalk-id')
+    if error := load('conversation-errors.json', {}).get(peer):
+        out({'error':error})
+        sys.exit(1)
     result = {'openConversationId':load('conversation.json','direct-chat'),'singleChat':True} if peer == 'open-peer' else load('direct-chats.json', {})[peer]
     out({'success':True,'result':{'conversationInfo':result}})
 elif method == ('event', 'consume'):
-    assert args[2] == 'user_im_message_receive_o2o' and arg('--open-dingtalk-id') == 'open-peer'
+    peer = arg('--open-dingtalk-id')
+    assert args[2] == 'user_im_message_receive_o2o'
+    assert peer == 'open-peer' or peer in load('direct-chats.json', {})
     assert '--flatten' in args and arg('--format') == 'ndjson'
-    print('[event] ready event_key=user_im_message_receive_o2o bus_pid=314 subscribe_id=sub-1',file=sys.stderr,flush=True)
+    stream = root/('events.jsonl' if peer == 'open-peer' else f'events-{peer}.jsonl')
+    sub_id = 'sub-1' if peer == 'open-peer' else f'sub-{peer}'
+    print(f'[event] ready event_key=user_im_message_receive_o2o bus_pid=314 subscribe_id={sub_id}',file=sys.stderr,flush=True)
     print('[event] transport {"state":"idle","source":"inferred","observed":true,"reconnect_count":0}',file=sys.stderr,flush=True)
     position = 0
     while True:
@@ -94,29 +115,36 @@ elif method == ('chat', '+messages-mget'):
     out({'contractVersion':'im.message-list.v1','messagesComplete':wanted in rows,
          'messages':[rows[wanted]] if wanted in rows else [],'notFoundCount':0 if wanted in rows else 1})
 elif method == ('chat', '+chat-messages'):
-    assert arg('--open-dingtalk-id') == 'open-peer' and '--page-all' in args and arg('--order') == 'asc'
-    assert arg('--start') < arg('--end')
+    peer = arg('--open-dingtalk-id')
+    assert peer == 'open-peer' or peer in load('direct-chats.json', {})
+    assert '--page-all' in args and arg('--order') == 'asc' and arg('--start') < arg('--end')
+    history = 'history.json' if peer == 'open-peer' else f'history-{peer}.json'
     out({'contractVersion':'im.message-list.v1','complete':True,'paginationKnown':True,
-         'hasMore':False,'failures':[],'messages':load('history.json',[])})
+         'hasMore':False,'failures':[],'messages':load(history,[])})
 elif method == ('chat', '+messages-send'):
-    assert arg('--as') == 'user' and arg('--open-dingtalk-id') == 'open-peer'
+    peer = arg('--open-dingtalk-id')
+    assert arg('--as') == 'user' and (peer == 'open-peer' or peer in load('direct-chats.json', {}))
     assert arg('--msg-type') == 'text' and arg('--text') == '-' and '--body-stdin' in args
     text = sys.stdin.buffer.read().decode()
     key = arg('--idempotency-key')
     if '--dry-run' in args:
         assert '--yes' not in args
-        out({'executed':False,'actions':[{'tool':'send_personal_message','identity':'user','arguments':{'receiverOpenDingTalkId':'open-peer','uuid':key,
+        out({'executed':False,'actions':[{'tool':'send_personal_message','identity':'user','arguments':{'receiverOpenDingTalkId':peer,'uuid':key,
              'msgType':'text','content':json.dumps({'content':text.strip()})}}]})
     else:
         assert '--yes' in args
         with (root/'sent.jsonl').open('a') as file:
             file.write(json.dumps([key,text])+'\n')
+        with (root/'delivery-targets.jsonl').open('a') as file:
+            file.write(json.dumps([key, peer])+'\n')
         mode = load('send-mode.json','accepted')
         if mode == 'lost':
             sys.exit(2)
         if mode == 'early_echo':
             time.sleep(1)
-        ref = {'openMessageId':'message-'+key, 'openConversationId':'direct-chat'}
+        conversation = ('direct-chat' if peer == 'open-peer'
+                        else load('direct-chats.json', {})[peer]['openConversationId'])
+        ref = {'openMessageId':'message-'+key, 'openConversationId':conversation}
         receipt = {'contractVersion':'im.message-send-receipt.v1','openTaskId':'task-'+key,
                    'readyForMessageActions':mode == 'accepted'}
         if mode == 'accepted':
@@ -776,6 +804,69 @@ async def test_selects_exact_recent_chat_and_reuses_manual_selection_after_resta
             await call(restarted, "contacts.bind", contact_ref=recent["contact_ref"])
     finally:
         await restarted.close()
+
+
+async def test_recent_selection_reuses_verified_self_but_requires_live_chat_identity(fixture):
+    root, database, instances = fixture
+    save(root, "directory.json", {"新同事": [dict(name="新同事", userId="1001", openDingTalkId="open-recipient")]})
+    save(root, "recent.json", {"complete": True, "conversations": [
+        {"type": "direct", "conversationId": "direct-recipient", "name": "新同事"},
+    ]})
+    save(root, "direct-chats.json", {"open-recipient": {"openConversationId": "direct-recipient", "singleChat": True}})
+    timeout_error = {"category": "api", "message": "dial tcp: i/o timeout", "retryable": False}
+    pool = host(instances, asyncio.Queue())
+    try:
+        assert len(await pool.list_bindings()) == 1
+        recent_error = {"reason": "dns_resolution_failed", "retryable": False}
+        save(root, "recent-error.json", recent_error)
+        with pytest.raises(ShimError, match="^DWS_NETWORK_UNAVAILABLE$"):
+            await call(pool, "contacts.list")
+        (root / "recent-error.json").unlink()
+        [fresh] = (await call(pool, "contacts.list"))["contacts"]
+        assert "cached" not in fresh
+        save(root, "recent-error.json", recent_error)
+        [candidate] = (await call(pool, "contacts.list"))["contacts"]
+        assert candidate["cached"] is True and candidate["peer_label"] == fresh["peer_label"]
+        assert (root / "recent-attempts").read_text().splitlines() == ["recent", "recent"]
+        save(root, "identity-error.json", timeout_error)
+        save(root, "conversation-errors.json", {"open-recipient": timeout_error})
+        with pytest.raises(ShimError, match="^DWS_TIMEOUT$"):
+            await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM dws_contacts").fetchone()[0] == 0
+
+        # The same opaque candidate remains usable after the gateway recovers.
+        (root / "conversation-errors.json").unlink()
+        selected = await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        assert selected["binding"]["peer_label"] == "新同事"
+        assert (root / "identity-checks").read_text().splitlines() == ["get-self"]
+        save(root, "auth.json", False)
+        with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
+            await call(pool, "contacts.bind", contact_ref=candidate["contact_ref"])
+        with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
+            await call(pool, "contacts.list")
+        save(root, "auth.json", True)
+        with pytest.raises(ShimError, match="^DWS_NETWORK_UNAVAILABLE$"):
+            await call(pool, "contacts.list")
+        assert not sent(root)
+    finally:
+        await pool.close()
+
+
+async def test_recent_requires_reauthorization_when_dws_reports_invalid_auth_code(fixture):
+    root, _, instances = fixture
+    save(root, "recent-error.json", {
+        "category": "internal", "code": 5,
+        "message": "resolve access token: invalidParameter.authCode.notFound",
+    })
+    pool = host(instances, asyncio.Queue())
+    try:
+        with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
+            await call(pool, "contacts.list")
+        assert (root / "recent-attempts").read_text().splitlines() == ["recent"]
+        assert not sent(root)
+    finally:
+        await pool.close()
 
 
 async def test_contact_discovery_ignores_partial_history_and_rejects_unverified_targets(

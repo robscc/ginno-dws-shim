@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from dws_client import Binding, DwsClient, DwsError, _payload, stable_id
+from dws_client import Account, Binding, DwsClient, DwsError, _payload, stable_id
 
 _MAX_RESULTS = 20
 _MAX_CANDIDATES = 256
 _CANDIDATE_TTL = 600
+_SELF_ID_TTL = 120
+_RECENT_CACHE_TTL = 300
 
 
 @dataclass(frozen=True)
@@ -33,28 +35,56 @@ def _label(value: object) -> bool:
 
 
 class ContactDirectory:
-    def __init__(self, client: DwsClient, account: Binding):
+    def __init__(self, client: DwsClient, account: Account):
         self.client = client
         self.account = account
         self.candidates: dict[str, tuple[float, Contact]] = {}
+        self._identity: tuple[str, float] | None = None
+        self._identity_lock = asyncio.Lock()
+        self._recent_cache: tuple[float, list[Contact]] | None = None
+
+    async def self_open_id(self) -> str:
+        async with self._identity_lock:
+            if self._identity and time.monotonic() < self._identity[1]:
+                await self.client.auth(self.account.self_user_id)
+                return self._identity[0]
+            identity = await self.client.self_open_id(self.account.self_user_id)
+            self._identity = (identity, time.monotonic() + _SELF_ID_TTL)
+            return identity
+
+    async def invalidate_account_cache(self) -> None:
+        async with self._identity_lock:
+            self._identity = None
+            self._recent_cache = None
 
     async def list(self, query: str):
-        await self.client.auth(self.account.self_user_id)
-        contacts = await self.search(query) if query else await self.recent()
+        cached_until = None
+        try:
+            await self.client.auth(self.account.self_user_id)
+            if query:
+                contacts = await self.search(query)
+            else:
+                contacts, cached_until = await self._recent_contacts()
+        except DwsError as error:
+            if error.code in ("AUTH_REQUIRED", "UNKNOWN_BINDING"):
+                await self.invalidate_account_cache()
+            raise
         now = time.monotonic()
         self.candidates = {key: row for key, row in self.candidates.items() if row[0] > now}
         results = []
+        expires = cached_until if cached_until is not None else now + _CANDIDATE_TTL
         for contact in contacts[:_MAX_RESULTS]:
             ref = uuid4().hex
-            self.candidates[ref] = (now + _CANDIDATE_TTL, contact)
-            results.append(
-                {
-                    "contact_ref": ref,
-                    "peer_label": contact.name,
-                    "account_label": self.account.account_label,
-                    "detail": contact.detail,
-                }
-            )
+            self.candidates[ref] = (expires, contact)
+            candidate: dict[str, str | bool | None] = {
+                "contact_ref": ref,
+                "peer_label": contact.name,
+                "account_label": self.account.account_label,
+                "detail": contact.detail,
+            }
+            if cached_until is not None:
+                candidate["cached"] = True
+            results.append(candidate)
         while len(self.candidates) > _MAX_CANDIDATES:
             del self.candidates[next(iter(self.candidates))]
         return {"contacts": results}
@@ -83,12 +113,28 @@ class ContactDirectory:
         exact = [contact for contact in contacts.values() if contact.detail == query]
         return exact if exact or query.isdecimal() else list(contacts.values())
 
+    async def _recent_contacts(self) -> tuple[list[Contact], float | None]:
+        try:
+            contacts = await self.recent()
+        except DwsError as error:
+            snapshot = self._recent_cache
+            if (
+                error.code not in ("DWS_TIMEOUT", "DWS_NETWORK_UNAVAILABLE")
+                or snapshot is None
+                or snapshot[0] <= time.monotonic()
+            ):
+                raise
+            expires, contacts = snapshot
+            return contacts, expires
+        self._recent_cache = (time.monotonic() + _RECENT_CACHE_TTL, contacts[:_MAX_RESULTS]) if contacts else None
+        return contacts, None
+
     async def recent(self) -> list[Contact]:
         end = datetime.now(timezone.utc).replace(microsecond=0)
         try:
             contacts = await self._recent_window(end, timedelta(hours=2))
         except DwsError as error:
-            if error.code not in {"DWS_TIMEOUT", "DWS_FAILED", "HISTORY_INCOMPLETE"}:
+            if error.code != "HISTORY_INCOMPLETE":
                 raise
             return await self._recent_window(end, timedelta(minutes=30))
         return contacts or await self._recent_window(end, timedelta(hours=24))
@@ -136,7 +182,7 @@ class ContactDirectory:
         if candidate is None or candidate[0] <= time.monotonic():
             raise DwsError("CONTACT_EXPIRED")
         contact = candidate[1]
-        self_id = await self.client.self_open_id(self.account.self_user_id)
+        self_id = await self.self_open_id()
         if self.account.self_open_id not in (None, self_id):
             raise DwsError("CONTACT_UNVERIFIED")
         if contact.peer_id:
@@ -168,6 +214,14 @@ class ContactDirectory:
             return_exceptions=True,
         )
         verified = [row for row, cid in zip(matches, ids) if cid == contact.conversation_id]
-        if len(verified) != 1:
-            raise DwsError("CONTACT_UNVERIFIED")
-        return verified[0], contact.conversation_id, self_id
+        if len(verified) == 1:
+            return verified[0], contact.conversation_id, self_id
+        if not verified:
+            # A lookup that could not run does not prove the candidate belongs to another chat.
+            failures = [result for result in ids if isinstance(result, BaseException)
+                        and not (isinstance(result, DwsError) and result.code == "UNKNOWN_BINDING")]
+            if failures:
+                authorization = next((error for error in failures
+                                      if isinstance(error, DwsError) and error.code == "AUTH_REQUIRED"), None)
+                raise authorization or failures[0]
+        raise DwsError("CONTACT_UNVERIFIED")
