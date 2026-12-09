@@ -156,7 +156,7 @@ async def connector_control(
         response = {"type": "response", "id": request_id}
         try:
             if method == "hello":
-                result = hello_result(params, contacts=True)
+                result = hello_result(params, contacts=True, auto_start=True)
                 result["capabilities"]["account_login"] = config_files is not None
                 negotiated = True
             elif not negotiated:

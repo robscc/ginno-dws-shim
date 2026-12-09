@@ -96,7 +96,7 @@ def load_config(path: Path) -> tuple[list[Binding], bool]:
 
 
 def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False,
-                 contact_authorization: bool = False) -> dict:
+                 contact_authorization: bool = False, auto_start: bool = False) -> dict:
     versions = params.get("versions")
     if not isinstance(versions, list) or not any(type(item) is int and item == 1 for item in versions):
         raise DwsError("INCOMPATIBLE_VERSION")
@@ -108,6 +108,8 @@ def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool =
         "self_events": False,
         "requires_confirmation": True,
     }
+    if auto_start:
+        capabilities.update(auto_start_cursor=True, calendar_read=True)
     if contacts:
         capabilities["contact_discovery"] = True
     if contact_authorization:
@@ -516,7 +518,10 @@ class Shim:
     async def submit(self, binding: Binding, params: dict):
         ref = binding.binding_ref
         key, text = params.get("send_key"), params.get("text")
-        cursor = params.get("approved_cursor")
+        automatic = "auto_start_cursor" in params
+        if automatic and (not self.managed or "approved_cursor" in params or "auto_reply_cursor" in params):
+            raise DwsError("CONFIRMATION_REQUIRED")
+        cursor = params.get("auto_start_cursor" if automatic else "approved_cursor")
         if not stable_id(key) or len(key) > 128 or not isinstance(text, str) or not text.strip():
             raise DwsError("INVALID_ARGUMENT")
         try:
@@ -637,7 +642,7 @@ class Shim:
     async def request(self, request_id, method, params):
         if method == "hello":
             result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=True,
-                                  contact_authorization=not self.managed)
+                                  contact_authorization=not self.managed, auto_start=self.managed)
             self.negotiated = True
             return result
         if not self.negotiated:
@@ -669,12 +674,19 @@ class Shim:
             if not stable_id(candidate):
                 raise DwsError("INVALID_ARGUMENT")
             return await self.bind_contact(candidate)
-        if method not in {"sync.head", "sync.open", "sync.ack", "send.submit", "send.lookup"}:
+        if method not in {"sync.head", "sync.open", "sync.ack", "send.submit", "send.lookup", "calendar.self_busy"}:
             raise DwsError("UNSUPPORTED")
         ref = params.get("binding_ref")
         if not isinstance(ref, str) or ref not in self.bindings:
             raise DwsError("UNKNOWN_BINDING")
         binding = self.bindings[ref]
+        if method == "calendar.self_busy":
+            if not self.managed:
+                raise DwsError("UNSUPPORTED")
+            if set(params) != {"binding_ref", "start", "end"}:
+                raise DwsError("INVALID_ARGUMENT")
+            await self.client.auth(binding.self_user_id)
+            return await self.client.self_busy(params["start"], params["end"])
         if method == "sync.head":
             listener = await self.observe(binding)
             head = self.store.state(ref)["head"]

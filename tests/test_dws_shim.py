@@ -65,6 +65,9 @@ elif method == ('auth', 'login'):
     (root/'reauthorized').touch()
     (root/'recent-error.json').unlink(missing_ok=True)
     out({'success':True})
+elif method == ('calendar', '+my-free'):
+    assert arg('--start') < arg('--end') and '--yes' not in args
+    out({'result':load('calendar.json', {'complete':True,'busy':[],'count':0,'free':True})})
 elif method == ('contact', 'user'):
     if args[2] == 'search':
         query = next(value.removeprefix('--query=') for value in args if value.startswith('--query='))
