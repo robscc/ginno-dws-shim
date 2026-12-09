@@ -29,8 +29,12 @@ import sys
 import time
 from pathlib import Path
 
-root = Path(os.environ['GINNO_TEST_DWS_DIR'])
+root = Path(os.environ.get('GINNO_TEST_DWS_DIR') or os.environ['DWS_CONFIG_DIR'])
 args = sys.argv[1:]
+trace = root/'invocations.jsonl'
+if trace.is_file():
+    with trace.open('a') as log:
+        log.write(json.dumps(args if args == ['--version'] else args[2:4])+'\n')
 
 def out(data):
     print(json.dumps(data, ensure_ascii=False), flush=True)
@@ -236,8 +240,10 @@ class ShimError(Exception):
 class ProtocolHost:
     """Run the wire tests without importing the Ginno runtime."""
 
-    def __init__(self, config, events, offline):
+    def __init__(self, config, events, offline, *, env=None, cwd=None):
         [self.instance] = json.loads(config.read_text())["instances"]
+        self.env = env
+        self.cwd = cwd
         self.events = events
         self.offline = offline
         self.process = None
@@ -257,6 +263,8 @@ class ProtocolHost:
                 *self.instance["args"],
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
+                env=self.env,
+                cwd=self.cwd,
                 limit=256 * 1024,
             )
             self.reader = asyncio.create_task(self.read())

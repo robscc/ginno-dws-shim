@@ -95,6 +95,34 @@ def load_config(path: Path) -> tuple[list[Binding], bool]:
         raise DwsError("INVALID_CONFIG") from None
 
 
+def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False) -> dict:
+    versions = params.get("versions")
+    if not isinstance(versions, list) or not any(type(item) is int and item == 1 for item in versions):
+        raise DwsError("INCOMPATIBLE_VERSION")
+    capabilities = {
+        "typing": False,
+        "replay": False,
+        "send_lookup": receipt_lookup,
+        "send_idempotency": False,
+        "self_events": False,
+        "requires_confirmation": True,
+    }
+    if contacts:
+        capabilities.update(contact_discovery=True, contact_authorization=True)
+    return {"version": 1, "capabilities": capabilities}
+
+
+def read_request(raw: bytes) -> tuple[str, str, dict]:
+    if len(raw) > MAX_FRAME_BYTES:
+        raise DwsError("FRAME_TOO_LARGE")
+    request = decode(raw)
+    request_id, method, params = request.get("id"), request.get("method"), request.get("params")
+    if (request.get("type") != "request" or not stable_id(request_id)
+            or not isinstance(method, str) or not isinstance(params, dict)):
+        raise DwsError("INVALID_FRAME")
+    return request_id, method, params
+
+
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
@@ -278,12 +306,15 @@ class Shim:
         writer,
         *,
         receipt_lookup: bool,
+        contacts: bool = True,
     ):
         self.client = client
         self.account = bindings[0]
         self.directory = ContactDirectory(client, self.account)
         self.authorization = asyncio.Lock()
-        self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
+        self.contacts = contacts
+        saved = store.contacts(self.account.profile) if contacts else []
+        self.saved = {row.binding_ref: row for row in saved}
         self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
         self.writer = writer
@@ -610,29 +641,15 @@ class Shim:
 
     async def request(self, request_id, method, params):
         if method == "hello":
-            versions = params.get("versions")
-            if not isinstance(versions, list) or not any(
-                type(item) is int and item == 1 for item in versions
-            ):
-                raise DwsError("INCOMPATIBLE_VERSION")
+            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=self.contacts)
             self.negotiated = True
-            return {
-                "version": 1,
-                "capabilities": {
-                    "typing": False,
-                    "replay": False,
-                    "send_lookup": self.receipt_lookup,
-                    "send_idempotency": False,
-                    "self_events": False,
-                    "requires_confirmation": True,
-                    "contact_discovery": True,
-                    "contact_authorization": True,
-                },
-            }
+            return result
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
+        if method.startswith("contacts.") and not self.contacts:
+            raise DwsError("UNSUPPORTED")
         if method == "contacts.authorize":
             if params:
                 raise DwsError("INVALID_ARGUMENT")
@@ -703,19 +720,8 @@ class Shim:
 
     async def read(self, reader):
         while raw := await reader.readline():
-            request = decode(raw)
-            request_id, method, params = (
-                request.get("id"),
-                request.get("method"),
-                request.get("params"),
-            )
-            if (
-                request.get("type") != "request"
-                or not stable_id(request_id)
-                or not isinstance(method, str)
-                or not isinstance(params, dict)
-                or len(self.tasks) > 128
-            ):
+            request_id, method, params = read_request(raw)
+            if len(self.tasks) > 128:
                 raise DwsError("INVALID_FRAME")
             if not self.negotiated:
                 await self.reply(request_id, method, params)
@@ -743,6 +749,10 @@ async def run(args, bindings, lookup, store):
         await asyncio.gather(*(validate_binding(client, binding, own) for binding in bindings))
         print(json.dumps({"ok": True, "dws_version": version, "verified_bindings": len(bindings)}))
         return
+    await serve_shim(client, bindings, store, receipt_lookup=lookup)
+
+
+async def serve_shim(client, bindings, store, *, receipt_lookup: bool, contacts: bool = True):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES - 1)
     input_transport, _ = await loop.connect_read_pipe(
@@ -753,7 +763,8 @@ async def run(args, bindings, lookup, store):
     )
     writer = asyncio.StreamWriter(output_transport, protocol, None, loop)
     try:
-        await Shim(client, bindings, store, writer, receipt_lookup=lookup).run(reader)
+        shim = Shim(client, bindings, store, writer, receipt_lookup=receipt_lookup, contacts=contacts)
+        await shim.run(reader)
     finally:
         input_transport.close()
         output_transport.close()
@@ -763,6 +774,23 @@ def default_database(config: Path) -> Path:
     home = Path(os.environ.get("GINNO_HOME") or Path.home() / ".ginno").expanduser().resolve()
     binding_config = hashlib.sha256(os.fsencode(config.resolve())).hexdigest()
     return home / "delegated-shims" / binding_config / "dws-shim.sqlite3"
+
+
+def run_with_ledger(database: Path, serve) -> int:
+    with private_file(
+        database.with_name(database.name + ".log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    ) as fd:
+        with os.fdopen(os.dup(fd), "a", encoding="utf-8") as log_file:
+            logging.basicConfig(
+                stream=log_file, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+            )
+            try:
+                with Ledger.open(database) as store:
+                    asyncio.run(serve(store))
+            except _STOP_ERRORS as error:
+                log.error("DWS shim stopped (%s)", error_code(error))
+                return 1
+    return 0
 
 
 def main():
@@ -787,21 +815,7 @@ def main():
             database = args.db if args.db is not None else default_database(args.config)
             if args.db is None:
                 database.parent.mkdir(parents=True, exist_ok=True)
-            with private_file(
-                database.with_name(database.name + ".log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT
-            ) as fd:
-                with os.fdopen(os.dup(fd), "a", encoding="utf-8") as log_file:
-                    logging.basicConfig(
-                        stream=log_file,
-                        level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s",
-                    )
-                    try:
-                        with Ledger.open(database) as store:
-                            asyncio.run(run(args, bindings, lookup, store))
-                    except _STOP_ERRORS as error:
-                        log.error("DWS shim stopped (%s)", error_code(error))
-                        return 1
+            return run_with_ledger(database, lambda store: run(args, bindings, lookup, store))
     except _STOP_ERRORS as error:
         summary = error_code(error)
         print(f"DWS shim stopped ({summary})", file=sys.stderr)

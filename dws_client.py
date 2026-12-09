@@ -255,10 +255,11 @@ def _message_ref(payload: dict, conversation_id: str) -> str | None:
 
 
 class DwsClient:
-    def __init__(self, executable: Path, profile: str):
+    def __init__(self, executable: Path, profile: str, *, env: dict[str, str] | None = None):
         self.executable = executable.resolve(strict=True)
         self.executable_stamp = self._stamp()
         self.profile = profile
+        self.env = env
 
     def _stamp(self):
         stat = self.executable.stat()
@@ -286,6 +287,7 @@ class DwsClient:
                     else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    env=self.env,
                 )
                 tasks = [
                     asyncio.create_task(_read_output(proc.stdout, _MAX_OUTPUT_BYTES)),
@@ -414,6 +416,7 @@ class DwsClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=MAX_FRAME_BYTES - 1,
+            env=self.env,
         )
 
     async def verify_message(
