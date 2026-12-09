@@ -36,12 +36,22 @@ def managed(tmp_path):
     fake = tmp_path / "dws"
     # Profile metadata can be read with either HOME, but DWS may resolve
     # its login credentials relative to the system user's home directory.
-    home_check = """import os
+    home_check = """import json
+import os
 import pwd
 import sys
+from pathlib import Path
 
 if sys.argv[3:5] == ['auth', 'status'] and os.environ['HOME'] != pwd.getpwuid(os.getuid()).pw_dir:
     print('{"authenticated": false}')
+    sys.exit(0)
+if sys.argv[1:] in (['auth', 'login', '--format', 'json'],
+                    ['--profile', 'org:self-user', 'auth', 'login', '--format', 'json']):
+    root = Path(os.environ['DWS_CONFIG_DIR'])
+    (root / 'login-invocations.json').write_text(json.dumps(sys.argv[1:]))
+    (root / 'profiles.json').unlink(missing_ok=True)
+    (root / 'auth.json').unlink(missing_ok=True)
+    print('{"success": true}')
     sys.exit(0)
 """
     fake.write_text(f"#!{sys.executable}\n{home_check}{FAKE_DWS}", encoding="utf-8")
@@ -161,6 +171,9 @@ async def test_run_preserves_binding_and_ledger_and_requires_approval(managed):
     checker, _ = start("check", "check", seeded=True)
     try:
         [expected] = await checker.list_bindings()
+        assert expected["capabilities"].pop("account_login") is True
+        with pytest.raises(ShimError, match="UNSUPPORTED"):
+            await checker.exchange("account.login", {})
     finally:
         await checker.close()
     pool, data = start("run", "run", seeded=True)
@@ -191,8 +204,9 @@ async def test_run_preserves_binding_and_ledger_and_requires_approval(managed):
         await restarted.close()
 
 
+@pytest.mark.parametrize("login_required", [False, True])
 async def test_ginno_installs_and_activates_the_managed_connector(
-    managed, tmp_path, monkeypatch
+    managed, tmp_path, monkeypatch, login_required
 ):
     git_module = pytest.importorskip("ginno_runtime.delegated_chat.connector_git")
     host_module = pytest.importorskip("ginno_runtime.delegated_chat.connectors")
@@ -287,7 +301,27 @@ async def test_ginno_installs_and_activates_the_managed_connector(
         assert job.plugin_id == MANIFEST["id"] and not trace.read_text()
         settings["values"].pop("profile")
         config = contract.ConnectorConfig(revision=0, **settings)
+        if login_required:
+            save(config_dir, "profiles.json", {"profiles": []})
+            save(config_dir, "auth.json", False)
         result = await manager.test(job.plugin_id, config)
+        if login_required:
+            assert result.error == "LOCAL_LOGIN_REQUIRED"
+            assert not (config_dir / "login-invocations.json").exists()
+            authorization = await manager.authorize(job.plugin_id, config)
+            assert authorization.resolved_values == {"profile": BINDING["profile"]}
+            assert json.loads((config_dir / "login-invocations.json").read_text()) == [
+                "auth",
+                "login",
+                "--format",
+                "json",
+            ]
+            [before_save] = await manager.list()
+            assert before_save.revision == 0 and before_save.status == "unconfigured"
+            config = config.model_copy(
+                update={"values": config.values | authorization.resolved_values}
+            )
+            result = authorization.connection
         assert result.ok and result.stages == {
             "account_binding": "passed",
             "history_read": "passed",
@@ -297,9 +331,9 @@ async def test_ginno_installs_and_activates_the_managed_connector(
         generation = view.instance_id.rsplit(":", 1)[1]
         saved_file = manager.root / job.plugin_id / generation / "config.json"
         assert json.loads(saved_file.read_text())["values"]["profile"] == BINDING["profile"]
-        assert [json.loads(line) for line in trace.read_text().splitlines()].count(
-            ["profile", "list"]
-        ) == 2
+        assert sum(
+            json.loads(line) == ["profile", "list"] for line in trace.read_text().splitlines()
+        ) == (3 if login_required else 2)
         # Later calls still pass the saved profile explicitly when the default changes.
         save(config_dir, "profiles.json", {"profiles": []})
         assert await pool.list_bindings() == []
