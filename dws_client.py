@@ -385,6 +385,18 @@ class DwsClient:
             return defaults[0]["profile"]
         raise DwsError("ACCOUNT_SELECTION_REQUIRED")
 
+    async def login(self) -> None:
+        args = ("auth", "login", "--format", "json")
+        argv = self.argv(*args) if self.profile else (self.executable, *args)
+        try:
+            code, _, _ = await self._run(argv, timeout=600)
+        except DwsError as exc:
+            if exc.code == "DWS_TIMEOUT":
+                raise DwsError("AUTHORIZATION_TIMEOUT") from None
+            raise
+        if code:
+            raise DwsError("AUTHORIZATION_FAILED")
+
     async def authorize(self, self_user_id: str) -> None:
         # The CLI opens the official browser flow and owns its loopback callback.
         code, _, _ = await self._run(self.argv("auth", "login", "--format", "json"), timeout=600)

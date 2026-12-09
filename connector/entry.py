@@ -399,6 +399,18 @@ class DwsClient:
             return defaults[0]["profile"]
         raise DwsError("ACCOUNT_SELECTION_REQUIRED")
 
+    async def login(self) -> None:
+        args = ("auth", "login", "--format", "json")
+        argv = self.argv(*args) if self.profile else (self.executable, *args)
+        try:
+            code, _, _ = await self._run(argv, timeout=600)
+        except DwsError as exc:
+            if exc.code == "DWS_TIMEOUT":
+                raise DwsError("AUTHORIZATION_TIMEOUT") from None
+            raise
+        if code:
+            raise DwsError("AUTHORIZATION_FAILED")
+
     async def authorize(self, self_user_id: str) -> None:
         # The CLI opens the official browser flow and owns its loopback callback.
         code, _, _ = await self._run(self.argv("auth", "login", "--format", "json"), timeout=600)
@@ -1999,8 +2011,39 @@ def configured_account(profile: str, values: dict[str, str]) -> tuple[Account, l
     return account, bindings
 
 
-async def readonly_connector(config_files: tuple[Path, Path] | None = None):
+async def authorize_account(config_files: tuple[Path, Path]) -> dict:
+    client, values = load_connector_config(*config_files)
+    await client.version()
+    automatic = not client.profile
+    if automatic:
+        try:
+            client.profile = await client.current_profile()
+        except DwsError as exc:
+            if exc.code != "AUTH_REQUIRED":
+                raise
+    if client.profile:
+        configured_account(client.profile, values)
+    await client.login()
+    if not client.profile:
+        client.profile = await client.current_profile()
+    account, _ = configured_account(client.profile, values)
+    try:
+        await client.auth(account.self_user_id)
+    except DwsError as exc:
+        if exc.code in ("AUTH_REQUIRED", "UNKNOWN_BINDING"):
+            raise DwsError("AUTHORIZATION_ACCOUNT_MISMATCH") from None
+        raise
+    return {
+        "authorized": True,
+        "resolved_values": {"profile": account.profile} if automatic else {},
+    }
+
+
+async def connector_control(
+    config_files: tuple[Path, Path] | None = None, *, authorize: bool = False
+):
     negotiated = False
+    login_started = False
     verified: dict[str, Binding] = {}
     directory = None
     while raw := sys.stdin.buffer.readline(MAX_FRAME_BYTES + 1):
@@ -2009,9 +2052,15 @@ async def readonly_connector(config_files: tuple[Path, Path] | None = None):
         try:
             if method == "hello":
                 result = hello_result(params, contacts=True)
+                result["capabilities"]["account_login"] = config_files is not None
                 negotiated = True
             elif not negotiated:
                 raise DwsError("NOT_READY")
+            elif authorize:
+                if login_started or method != "account.login" or params or config_files is None:
+                    raise DwsError("UNSUPPORTED")
+                login_started = True
+                result = await authorize_account(config_files)
             elif config_files is not None and method == "bindings.list":
                 directory = None
                 verified.clear()
@@ -2070,7 +2119,7 @@ async def run_connector(client: DwsClient, account: Account, bindings: list[Bind
 def connector_main() -> int:
     parser = argparse.ArgumentParser(description="Ginno managed DingTalk DWS connector")
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("probe", "check", "run"):
+    for mode in ("probe", "check", "authorize", "run"):
         modes.add_argument(
             f"--ginno-{mode}", dest="operation", action="store_const", const=mode
         )
@@ -2084,12 +2133,16 @@ def connector_main() -> int:
         if args.operation == "probe":
             if any(path is not None for path in paths):
                 raise DwsError("INVALID_CONFIG")
-            asyncio.run(readonly_connector())
+            asyncio.run(connector_control())
             return 0
         if not all(path is not None and path.is_absolute() for path in paths):
             raise DwsError("INVALID_CONFIG")
-        if args.operation == "check":
-            asyncio.run(readonly_connector((args.config, args.secrets)))
+        if args.operation in ("check", "authorize"):
+            asyncio.run(
+                connector_control(
+                    (args.config, args.secrets), authorize=args.operation == "authorize"
+                )
+            )
             return 0
         client, values = load_connector_config(args.config, args.secrets)
         account, bindings = configured_account(client.profile, values)
