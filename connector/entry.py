@@ -411,6 +411,13 @@ class DwsClient:
         if code:
             raise DwsError("AUTHORIZATION_FAILED")
 
+    async def authorize(self, self_user_id: str) -> None:
+        # The CLI opens the official browser flow and owns its loopback callback.
+        code, _, _ = await self._run(self.argv("auth", "login", "--format", "json"), timeout=600)
+        if code:
+            raise DwsError("AUTHORIZATION_FAILED")
+        await self.auth(self_user_id)
+
     async def auth(self, self_user_id: str):
         value = _payload(await self.json("auth", "status", "--readonly"), "authenticated")
         if value.get("authenticated") is not True:
@@ -615,6 +622,21 @@ class DwsClient:
             raise DwsError("INVALID_SEND_PLAN") from None
         if body.get("content") != text:
             raise DwsError("TEXT_CHANGED")
+
+    async def self_busy(self, start: str, end: str) -> dict:
+        try:
+            left, right = (datetime.fromisoformat(value) for value in (start, end))
+            if left.utcoffset() is None or right.utcoffset() is None or left >= right:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise DwsError("INVALID_ARGUMENT") from None
+        raw = await self.json("calendar", "+my-free", "--start", start, "--end", end)
+        data = _payload(raw, "free", "busy")
+        if (data.get("complete") is not True or type(data.get("free")) is not bool
+                or not isinstance(data.get("busy"), list) or data["free"] != (not data["busy"])
+                or type(data.get("count")) is not int or data["count"] != len(data["busy"])):
+            raise DwsError("UNVERIFIED_DWS_RESPONSE")
+        return {"availability": "free" if data["free"] else "busy"}
 
     async def send(self, binding: Binding, key: str, text: str) -> dict:
         return await self.json(*self.send_args(binding, key), "--yes", body=text, timeout=20)
@@ -1185,7 +1207,8 @@ def load_config(path: Path) -> tuple[list[Binding], bool]:
         raise DwsError("INVALID_CONFIG") from None
 
 
-def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False) -> dict:
+def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool = False,
+                 contact_authorization: bool = False, auto_start: bool = False) -> dict:
     versions = params.get("versions")
     if not isinstance(versions, list) or not any(type(item) is int and item == 1 for item in versions):
         raise DwsError("INCOMPATIBLE_VERSION")
@@ -1197,8 +1220,12 @@ def hello_result(params: dict, *, receipt_lookup: bool = False, contacts: bool =
         "self_events": False,
         "requires_confirmation": True,
     }
+    if auto_start:
+        capabilities.update(auto_start_cursor=True, calendar_read=True)
     if contacts:
         capabilities["contact_discovery"] = True
+    if contact_authorization:
+        capabilities["contact_authorization"] = True
     return {"version": 1, "capabilities": capabilities}
 
 
@@ -1400,7 +1427,9 @@ class Shim:
     ):
         self.client = client
         self.account = account or bindings[0].account
+        self.managed = account is not None
         self.directory = ContactDirectory(client, self.account)
+        self.authorization = asyncio.Lock()
         self.saved = {row.binding_ref: row for row in store.contacts(self.account.profile)}
         self.bindings = {**self.saved, **{row.binding_ref: row for row in bindings}}
         self.store = store
@@ -1601,7 +1630,10 @@ class Shim:
     async def submit(self, binding: Binding, params: dict):
         ref = binding.binding_ref
         key, text = params.get("send_key"), params.get("text")
-        cursor = params.get("approved_cursor")
+        automatic = "auto_start_cursor" in params
+        if automatic and (not self.managed or "approved_cursor" in params or "auto_reply_cursor" in params):
+            raise DwsError("CONFIRMATION_REQUIRED")
+        cursor = params.get("auto_start_cursor" if automatic else "approved_cursor")
         if not stable_id(key) or len(key) > 128 or not isinstance(text, str) or not text.strip():
             raise DwsError("INVALID_ARGUMENT")
         try:
@@ -1721,13 +1753,25 @@ class Shim:
 
     async def request(self, request_id, method, params):
         if method == "hello":
-            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=True)
+            result = hello_result(params, receipt_lookup=self.receipt_lookup, contacts=True,
+                                  contact_authorization=not self.managed, auto_start=self.managed)
             self.negotiated = True
             return result
         if not self.negotiated:
             raise DwsError("NOT_READY")
         if method == "bindings.list":
             return await self.list_bindings()
+        if method == "contacts.authorize":
+            if self.managed:
+                raise DwsError("UNSUPPORTED")
+            if params:
+                raise DwsError("INVALID_ARGUMENT")
+            if self.authorization.locked():
+                raise DwsError("AUTHORIZATION_IN_PROGRESS")
+            async with self.authorization:
+                await self.client.authorize(self.account.self_user_id)
+                await self.directory.invalidate_account_cache()
+            return {"authorized": True}
         if method == "contacts.list":
             query = params.get("query", "")
             if (
@@ -1742,12 +1786,19 @@ class Shim:
             if not stable_id(candidate):
                 raise DwsError("INVALID_ARGUMENT")
             return await self.bind_contact(candidate)
-        if method not in {"sync.head", "sync.open", "sync.ack", "send.submit", "send.lookup"}:
+        if method not in {"sync.head", "sync.open", "sync.ack", "send.submit", "send.lookup", "calendar.self_busy"}:
             raise DwsError("UNSUPPORTED")
         ref = params.get("binding_ref")
         if not isinstance(ref, str) or ref not in self.bindings:
             raise DwsError("UNKNOWN_BINDING")
         binding = self.bindings[ref]
+        if method == "calendar.self_busy":
+            if not self.managed:
+                raise DwsError("UNSUPPORTED")
+            if set(params) != {"binding_ref", "start", "end"}:
+                raise DwsError("INVALID_ARGUMENT")
+            await self.client.auth(binding.self_user_id)
+            return await self.client.self_busy(params["start"], params["end"])
         if method == "sync.head":
             listener = await self.observe(binding)
             head = self.store.state(ref)["head"]
@@ -1776,7 +1827,7 @@ class Shim:
                 return  # sync.open writes the response before replay.
             frame = dict(type="response", id=request_id, ok=True, result=result)
         except DwsError as error:
-            if method in ("bindings.list", "contacts.list", "contacts.bind"):
+            if method in ("bindings.list", "contacts.list", "contacts.bind", "contacts.authorize"):
                 log.info("DWS %s failed (%s)", method, error.code)
             frame = dict(
                 type="response",
@@ -1839,6 +1890,12 @@ async def serve_shim(client, bindings, store, *, receipt_lookup: bool, account: 
         output_transport.close()
 
 
+def default_database(config: Path) -> Path:
+    home = Path(os.environ.get("GINNO_HOME") or Path.home() / ".ginno").expanduser().resolve()
+    binding_config = hashlib.sha256(os.fsencode(config.resolve())).hexdigest()
+    return home / "delegated-shims" / binding_config / "dws-shim.sqlite3"
+
+
 def run_with_ledger(database: Path, serve) -> int:
     with private_file(
         database.with_name(database.name + ".log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT
@@ -1860,22 +1917,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dws", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--db", type=Path)
+    parser.add_argument("--db", type=Path, help="Ledger path. Defaults to a per-config path under GINNO_HOME.")
     parser.add_argument(
         "--check",
         action="store_true",
         help="Verify version, account and conversations without a listener or send.",
     )
     args = parser.parse_args()
-    if not args.dws.is_absolute() or (not args.check and args.db is None):
-        parser.error("--dws requires an absolute path, and --db is required for the shim")
+    if not args.dws.is_absolute():
+        parser.error("--dws requires an absolute path")
     os.umask(0o077)
     try:
         bindings, lookup = load_config(args.config)
         if args.check:
             asyncio.run(run(args, bindings, lookup, None))
         else:
-            return run_with_ledger(args.db, lambda store: run(args, bindings, lookup, store))
+            database = args.db if args.db is not None else default_database(args.config)
+            if args.db is None:
+                database.parent.mkdir(parents=True, exist_ok=True)
+            return run_with_ledger(database, lambda store: run(args, bindings, lookup, store))
     except _STOP_ERRORS as error:
         summary = error_code(error)
         print(f"DWS shim stopped ({summary})", file=sys.stderr)
@@ -2018,7 +2078,7 @@ async def connector_control(
         response = {"type": "response", "id": request_id}
         try:
             if method == "hello":
-                result = hello_result(params, contacts=True)
+                result = hello_result(params, contacts=True, auto_start=True)
                 result["capabilities"]["account_login"] = config_files is not None
                 negotiated = True
             elif not negotiated:

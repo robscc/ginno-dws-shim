@@ -60,6 +60,14 @@ method = tuple(args[:2])
 if method == ('auth', 'status'):
     assert '--readonly' in args
     out({'authenticated':load('auth.json', True),'corp_id':'org','user_id':'self-user'})
+elif method == ('auth', 'login'):
+    assert '--yes' not in args and '--recommend' not in args and '--no-browser' not in args
+    (root/'reauthorized').touch()
+    (root/'recent-error.json').unlink(missing_ok=True)
+    out({'success':True})
+elif method == ('calendar', '+my-free'):
+    assert arg('--start') < arg('--end') and '--yes' not in args
+    out({'result':load('calendar.json', {'complete':True,'busy':[],'count':0,'free':True})})
 elif method == ('contact', 'user'):
     if args[2] == 'search':
         query = next(value.removeprefix('--query=') for value in args if value.startswith('--query='))
@@ -368,6 +376,42 @@ async def open_fresh(pool, events):
     return cursor
 
 
+async def test_two_runtime_homes_use_independent_default_ledgers(fixture, monkeypatch):
+    root, explicit_database, instances = fixture
+    config = json.loads(instances.read_text())
+    args = config["instances"][0]["args"]
+    assert args[-2:] == ["--db", str(explicit_database)]
+    del args[-2:]
+    instances.write_text(json.dumps(config), encoding="utf-8")
+    first_home = root / "desktop"
+    second_home = root / "preflight"
+    first = host(instances, asyncio.Queue())
+    second = host(instances, asyncio.Queue())
+    try:
+        monkeypatch.setenv("GINNO_HOME", str(first_home))
+        await first.start()
+        monkeypatch.setenv("GINNO_HOME", str(second_home))
+        await second.start()
+        [first_binding] = await first.list_bindings()
+        [second_binding] = await second.list_bindings()
+        assert first_binding == second_binding
+        [first_db] = first_home.glob("delegated-shims/*/dws-shim.sqlite3")
+        [second_db] = second_home.glob("delegated-shims/*/dws-shim.sqlite3")
+        assert first_db.relative_to(first_home) == second_db.relative_to(second_home)
+        assert not explicit_database.exists()
+    finally:
+        await second.close()
+        await first.close()
+    monkeypatch.setenv("GINNO_HOME", str(first_home))
+    restarted = host(instances, asyncio.Queue())
+    try:
+        await restarted.start()
+        assert list(first_home.glob("delegated-shims/*/dws-shim.sqlite3")) == [first_db]
+        assert not sent(root)
+    finally:
+        await restarted.close()
+
+
 async def test_live_identity_filters_distinct_messages_and_replay(fixture):
     root, database, instances = fixture
     frames = asyncio.Queue()
@@ -390,6 +434,7 @@ async def test_live_identity_filters_distinct_messages_and_replay(fixture):
             send_lookup=True,
             requires_confirmation=True,
             contact_discovery=True,
+            contact_authorization=True,
         )
         assert await open_fresh(pool, frames) == 0
         text = "  两条同文消息\n保留空格  "
@@ -864,6 +909,10 @@ async def test_recent_requires_reauthorization_when_dws_reports_invalid_auth_cod
         with pytest.raises(ShimError, match="^AUTH_REQUIRED$"):
             await call(pool, "contacts.list")
         assert (root / "recent-attempts").read_text().splitlines() == ["recent"]
+        assert not (root / "reauthorized").exists()
+        assert await pool.request("dws", "contacts.authorize", {}) == {"authorized": True}
+        assert (root / "reauthorized").exists()
+        assert await call(pool, "contacts.list") == {"contacts": []}
         assert not sent(root)
     finally:
         await pool.close()

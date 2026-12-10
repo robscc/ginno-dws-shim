@@ -397,6 +397,13 @@ class DwsClient:
         if code:
             raise DwsError("AUTHORIZATION_FAILED")
 
+    async def authorize(self, self_user_id: str) -> None:
+        # The CLI opens the official browser flow and owns its loopback callback.
+        code, _, _ = await self._run(self.argv("auth", "login", "--format", "json"), timeout=600)
+        if code:
+            raise DwsError("AUTHORIZATION_FAILED")
+        await self.auth(self_user_id)
+
     async def auth(self, self_user_id: str):
         value = _payload(await self.json("auth", "status", "--readonly"), "authenticated")
         if value.get("authenticated") is not True:
@@ -601,6 +608,21 @@ class DwsClient:
             raise DwsError("INVALID_SEND_PLAN") from None
         if body.get("content") != text:
             raise DwsError("TEXT_CHANGED")
+
+    async def self_busy(self, start: str, end: str) -> dict:
+        try:
+            left, right = (datetime.fromisoformat(value) for value in (start, end))
+            if left.utcoffset() is None or right.utcoffset() is None or left >= right:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise DwsError("INVALID_ARGUMENT") from None
+        raw = await self.json("calendar", "+my-free", "--start", start, "--end", end)
+        data = _payload(raw, "free", "busy")
+        if (data.get("complete") is not True or type(data.get("free")) is not bool
+                or not isinstance(data.get("busy"), list) or data["free"] != (not data["busy"])
+                or type(data.get("count")) is not int or data["count"] != len(data["busy"])):
+            raise DwsError("UNVERIFIED_DWS_RESPONSE")
+        return {"availability": "free" if data["free"] else "busy"}
 
     async def send(self, binding: Binding, key: str, text: str) -> dict:
         return await self.json(*self.send_args(binding, key), "--yes", body=text, timeout=20)

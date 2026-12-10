@@ -553,3 +553,34 @@ async def test_managed_check_can_use_the_cli_default(managed, selection, expecte
         assert not list(data.iterdir()) and not sent(config_dir)
     finally:
         await pool.close()
+
+
+async def test_managed_full_auto_requires_current_cursor_and_projects_own_calendar(managed):
+    start, _, config_dir = managed
+    pool, _ = start("run", "full-auto", seeded=True)
+    try:
+        [binding] = await pool.list_bindings()
+        assert binding["capabilities"]["auto_start_cursor"] and binding["capabilities"]["calendar_read"]
+        params = {"binding_ref": binding["binding_ref"]}
+        window = {**params, "start": "2026-12-11T17:00:00+08:00", "end": "2026-12-11T17:30:00+08:00"}
+        assert await pool.exchange("calendar.self_busy", window) == {"availability": "free"}
+        save(config_dir, "calendar.json", {"complete": False, "busy": [], "count": 0, "free": True})
+        with pytest.raises(ShimError, match="UNVERIFIED_DWS_RESPONSE"):
+            await pool.exchange("calendar.self_busy", window)
+        cursor = (await pool.exchange("sync.head", params))["cursor"]
+        await pool.exchange("sync.open", {**params, "after": cursor})
+        await next_event(pool.events, "sync.ready")
+        draft = {**params, "send_key": "auto-opening", "text": "自动拟写的首句"}
+        rejected = await pool.exchange("send.submit", {**draft, "send_key": "stale", "auto_start_cursor": cursor + 1})
+        assert rejected["reason_code"] == "STALE_DRAFT"
+        assert sent(config_dir) == []
+        receipt = await next_event(pool.events, "send.receipt")
+        cursor = receipt["cursor"]
+        await pool.exchange("sync.ack", {**params, "cursor": cursor})
+        with pytest.raises(ShimError, match="CONFIRMATION_REQUIRED"):
+            await pool.exchange("send.submit", {**draft, "approved_cursor": cursor, "auto_start_cursor": cursor})
+        result = await pool.exchange("send.submit", {**draft, "auto_start_cursor": cursor})
+        assert result["state"] == "accepted"
+        assert sent(config_dir) == [[draft["send_key"], draft["text"]]]
+    finally:
+        await pool.close()

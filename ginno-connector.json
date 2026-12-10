@@ -5,6 +5,8 @@
   "name": "钉钉 DWS",
   "entry": "connector/entry.py",
   "auto_reply": false,
+  "auto_start": true,
+  "calendar_read": true,
   "contact_discovery": true,
   "fields": [
     {"id": "profile", "label": "DWS 账号（corpId:userId）", "required": false, "auto_fill": true},

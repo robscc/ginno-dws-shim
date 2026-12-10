@@ -4,13 +4,13 @@
 
 支持**一个已登录的个人 OAuth 账号、用户选定的单聊和纯文本消息**。shim 把每条钉钉来信原样送给 Ginno，并按 Ginno 提交的固定收件人与正文发送。目标、口吻、连续来信合并、草稿批准与接管均由 Ginno 处理。适配器入口见 [dws_shim.py](dws_shim.py)。通用帧定义见 [Ginno shim v1 手册](https://github.com/robscc/ginno/blob/main/docs/delegated-chat-shim.md)。
 
-运行环境为 macOS 或 Linux、Python 3.11+ 和已登录的 `dws`。适配器使用 Python 标准库，发送须逐条审批。可以在 Ginno 中从 Git 安装，也可以按第 5 节手工启动。
+运行环境为 macOS 或 Linux、Python 3.11+ 和已登录的 `dws`。适配器使用 Python 标准库。托管插件在支持全自动代聊的 Ginno 中可按单次委托授权，从首句开始自动发送。手工 shim 沿用逐条审批。可以在 Ginno 中从 Git 安装，也可以按第 5 节手工启动。
 
 ## 从 Git 安装
 
 1. 在 Ginno 的「连接器 → 管理代聊」中选择「从 Git 安装」，输入 `https://github.com/robscc/ginno-dws-shim.git`。已有固定单聊版可在插件列表或概览点击「从 Git 更新」。使用支持联系人发现和自动填写账号的新 Runtime。
 2. 打开插件设置，账号可留空。点击「测试连接」时，插件调用本机 `dws profile list` 识别已登录的账号。测试通过后保存，插件会固定此次确认的账号。如果缺少有效登录，支持账号授权的新 Ginno 会通过本机 `dws auth login` 打开钉钉页面。完成授权后自动重新测试。也可以在终端执行该命令。若有多个账号且没有明确的默认项，可以在 DWS CLI 选择默认账号，或填写稳定标识 `corpId:userId`。
-3. 在要承接代聊的 Ginno 会话里，打开「代聊委托 → 委托代聊」，从最近单聊或通讯录搜索中选择联系人。适配器会核对该联系人对应的单聊。同一个账号可选择多条单聊，各自使用独立的绑定、游标和逐条审批。
+3. 在要承接代聊的 Ginno 会话里，打开「代聊委托 → 委托代聊」，从最近单聊或通讯录搜索中选择联系人。适配器会核对该联系人对应的单聊。同一个账号可选择多条单聊，各自使用独立的绑定、游标和本次授权。
 
 插件使用当前系统用户的 HOME 启动 `dws`，默认从 `~/.dws` 读取已登录账号。自定义 DWS 配置目录和可执行文件路径可以选填。默认可执行文件依次查找 `~/.local/bin`、`~/.dws/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`。需要重新授权时，在终端用该账号登录。安装只检查协议。连接测试先验证读取能力，遇到认证失效才进入官方浏览器授权。用户选中并发起委托后，正式进程才订阅相应单聊。更新已配置的固定单聊版时保留原绑定和台账。
 
@@ -117,7 +117,9 @@ printf '%s' "$TEST_TEXT" | "$DWS" --profile "$PROFILE" chat +messages-send \
 
 v1.0.71 离线预检返回 `actions[0].arguments`，其中 `receiverOpenDingTalkId`、`uuid`、`msgType` 和 JSON 字符串 `content` 可核对。解析 `content` 后逐字比较其 `content` 字段。实测正文内换行、开头的 `@proof.txt` 或 `- ` 都可保持字面量。实测 `  @proof.txt\n下一行  \n` 在发送计划中变成 `@proof.txt\n下一行`。遇到 dws 计划与审过的正文不同，返回 `failed_before_accept / TEXT_CHANGED`，让用户看到修正后的稿件再确认。发送前拒绝空文本、超出 dws stdin 或 Ginno 256 KiB JSONL 帧限制的正文。保持 dws 的默认发送标记。发送计划能看到客户端侧标记，收件人界面是否显示以及怎样显示由真实账号联调确认。[个人发送实现](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/internal/shortcut/chat/unified_send.go) · [正文 stdin 与回执参数](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/internal/shortcut/chat/delivery.go)
 
-**确认之后才执行有副作用的调用。** 实际发送使用同一 argv，移除 `--dry-run`。dws leaf 声明 `confirmation=user_required`。只有能核对用户已确认该账号、收件人与正文，并符合所在组织授权规则时，才使用 `--yes`。在 Ginno v1 中，`send.submit` 带 `binding_ref`、`send_key` 和正文，没有确认方式字段。若组织要求逐条确认，部署需确保该 shim 只收到逐条获批的请求。可在 shim 增加本地确认，或由宿主接线强制该绑定使用确认档，不能从同一帧猜出自动档已获许可。本实现通过 `requires_confirmation=true` 固定确认档。宿主把已确认草稿对应的收件游标放在 `send.submit.params.approved_cursor`，shim 在发出命令前复核。发现新来信、本人发言或尚在处理的入站帧时，旧稿会被拒绝。[发送身份及幂等矩阵](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/skills/multi/dingtalk-chat/references/contracts.md)
+**确认之后才执行有副作用的调用。** 实际发送使用同一 argv，移除 `--dry-run`。dws leaf 声明 `confirmation=user_required`。核对本次账号、收件人、授权和确定的正文后，才使用 `--yes`。若组织要求逐条确认，部署需确保该 shim 只收到逐条获批的请求。可在 shim 增加本地确认，或由宿主接线强制该绑定使用确认档，不能从同一帧猜出自动档已获许可。宿主把已核对草稿对应的收件游标放在 `send.submit.params.approved_cursor`，shim 在发出命令前复核。托管插件另声明 `auto_start_cursor`，本次委托明确授权且在有效期内时，宿主可传 `send.submit.params.auto_start_cursor`。两种游标互斥，采用同样的新来信和会话核验。手工模式仍要求 `approved_cursor`。发现新来信、本人发言或尚在处理的入站帧时，旧稿会被拒绝。[发送身份及幂等矩阵](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/skills/multi/dingtalk-chat/references/contracts.md)
+
+当前账号的日历忙闲通过独立的 `calendar.self_busy` 调用。插件使用同一 `--profile` 查询显式时段，只返回 `free` 或 `busy`。查询失败或结果不完整时报告错误，日程标题和列表不进入委托。
 
 ### 推荐发送过程
 
@@ -167,9 +169,11 @@ python3 dws_shim.py \
   --dws "$DWS" --config "$BINDINGS" --check
 ```
 
-将以下内容保存为 `$GINNO_HOME/delegated-chat-shims.json`，默认目录为 `~/.ginno/`。示例中的 Python 3.11 或更新版本、程序、二进制和绑定配置均替换成本机绝对路径。`--db` 指向由当前用户管理的目录。完成配置后重启 Ginno，从普通会话点「委托代聊」。
+将以下内容保存为 `$GINNO_HOME/delegated-chat-shims.json`，默认目录为 `~/.ginno/`。示例中的 Python 3.11 或更新版本、程序、二进制和绑定配置均替换成本机绝对路径。完成配置后重启 Ginno，从普通会话点「委托代聊」。
 
-支持联系人发现的 Ginno 可点「最近单聊」，也可输入姓名或工号搜索。同名候选显示工号。选中最近单聊时，shim 会用钉钉返回的单聊 ID 核对收件人。已选绑定存入 `--db` 指向的 SQLite，重启后仍可选用。已有手工绑定继续从 `bindings.json` 加载。
+省略 `--db` 时，适配器将台账存入该 Runtime 的 `$GINNO_HOME/delegated-shims/`，按 `--config` 的绝对路径定位。同一后端重启、热切换和回滚会继续使用原台账。已经使用 `--db` 的部署应保留原路径，以便继续核对已有投递。并行部署各用自己的 `GINNO_HOME` 与端口，显式配置 `--db` 时也应指定各自的文件。真实单聊由一个活动委托管理，并行测试使用独立测试绑定。
+
+支持联系人发现的 Ginno 可点「最近单聊」，也可输入姓名或工号搜索。同名候选显示工号。选中最近单聊时，shim 会用钉钉返回的单聊 ID 核对收件人。已选绑定存入本实例的 SQLite，重启后仍可选用。已有手工绑定继续从 `bindings.json` 加载。授权失效时，支持重新授权的 Ginno 会显示「在浏览器重新授权」。点击后，DWS 用同一个 profile 打开官方页面，完成授权后 Ginno 会自动重试查询。
 
 点选最近单聊时，适配器会用通讯录核对收件人，再比对钉钉返回的单聊 ID。短时间内可复用已核实的本账号身份，每次仍核对登录状态和收件人的单聊。渠道调用超时后，候选在有效期内可再次选择。遇到网关断连或超时时，最近单聊最多保留五分钟内最后一次完整查询的结果，并标记为缓存。
 
@@ -184,8 +188,7 @@ python3 dws_shim.py \
       "args": [
         "/absolute/path/to/dws_shim.py",
         "--dws", "/absolute/path/to/dws",
-        "--config", "/absolute/path/to/bindings.json",
-        "--db", "/absolute/path/to/dws-shim.sqlite3"
+        "--config", "/absolute/path/to/bindings.json"
       ]
     }
   ]
